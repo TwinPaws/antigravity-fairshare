@@ -1,14 +1,10 @@
-# Antigravity FairShare — 家庭组双池额度透明分摊看板
+# Antigravity FairShare
 
-> **为什么做这个项目？**
->
-> Google AI Ultra 20x 家庭组拼车最怕一件事：**共享池的账算不清**——谁用了多少、Claude 池怎么突然见底了，靠猜说不清，而市面上不少独立监控工具的估算口径又让人心里觉得“很悬”。
->
-> 平时自己一直在用的 [`yuhuan-dev/antigravity-usage-monitor`](https://github.com/yuhuan-dev/antigravity-usage-monitor) 本地账本本身就非常顺手、计量够准。与其另起炉灶重复造轮子，不如直接**站在它的本地账本与官方池校准之上**，补上一套**家庭组多人聚合 + 双池独立核算 + 按份拆账（如 `5x / 5x / 10x`）**机制——让拼车的每一位组员在共享池里的额度消耗全都公开透明、有据可查。
+Google AI Ultra 20x 家庭组额度监控与按份拆账看板，基于 [`yuhuan-dev/antigravity-usage-monitor`](https://github.com/yuhuan-dev/antigravity-usage-monitor) 的本地账本开发。
 
-- **站在靠谱账本上，不玄学估算**：严格只读解析 `antigravity-usage-monitor` 的本地 SQLite 账本与官方池校准数据，绝不把容量相差近 50 倍的 `Gemini` 与 `Claude & GPT` 混为一谈。
-- **零依赖 & 零隐私上传**：采集器纯 Node.js 原生代码（**0 个第三方 npm 依赖**），强制 PII 脱敏白名单，只上传聚合数字与模型统计，绝不触碰对话内容、代码或本地路径。
-- **`$0` 自托管，全平台开箱即用**：后端自托管在 **Cloudflare Workers + D1**（绑定自己的自定义域名，免费计划即可 `$0` 运行，零外链 CDN），支持 Windows / macOS / Linux / Google Colab 一键安装与原地自更新。
+当初写这个项目，是因为和朋友拼 Ultra 20x 家庭组时，看了一圈其他监控工具总觉得额度估算不太靠谱，反倒是自己平时一直在用的 `antigravity-usage-monitor` 本地账本挺准、挺顺手。于是干脆直接在它的 SQLite 账本基础上加了一层家庭组汇总和份额拆账（比如 `5x / 5x / 10x`），把 `Gemini` 和 `Claude & GPT` 两个池子分开算，让拼车的每个人都能清楚看到共享池用了多少、各自还剩多少。
+
+实现尽量保持简单：本地采集器是纯 Node.js（0 第三方依赖，只读本地账本，只上传汇总数字，不碰对话和隐私）；后端直接部署在自己的 Cloudflare Workers + D1 上，免费套餐即可 `$0` 运行。
 
 ---
 
