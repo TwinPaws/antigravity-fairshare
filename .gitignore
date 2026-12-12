@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+
+# Cloudflare Wrangler / Local D1 state & deployment config
+.wrangler/
+.dev.vars
+.dev.vars.*
+backends/cloudflare-worker/wrangler.toml
+
+# Local secrets, member configs & collector configs
+config.json
+collector/config.json
+collector/config.*.json
+!collector/config.example.json
+*.local.json
+*.local.md
+member-configs/
+.env
+.env.*
+*.pem
+*.key
+
+# Collector runtime state & locks
+collector/state.json
+collector/state.json.bak
+collector/.lock
+
+# Local SQLite databases & temporary snapshots
+*.sqlite
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+
+# Temp & build artifacts
+tmp/
+dist/
+*.log
+
+# OS noise
+.DS_Store
+Thumbs.db

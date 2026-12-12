@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f3f5f9" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0a0f1a" media="(prefers-color-scheme: dark)">
+  <title>Antigravity 家庭额度看板</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%232563eb'/%3E%3Cstop offset='100%25' stop-color='%237c3aed'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M16 7l7 16h-3.4l-1.5-3.6h-4.2L12.4 23H9l7-16zm0 6.2L14.7 16.5h2.6L16 13.2z' fill='%23fff'/%3E%3C/svg%3E">
+  <!-- Apply saved theme before first paint (prevents light→dark flash). Static, no dynamic data. -->
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('agy_family_theme');
+        if (t !== 'light' && t !== 'dark') {
+          t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        }
+        document.documentElement.setAttribute('data-theme', t);
+      } catch (e) { /* ignore */ }
+    })();
+  </script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <!-- Toast notification container -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
+
+  <!-- Initial boot loader -->
+  <div id="boot-screen" class="boot-screen">
+    <div class="boot-spinner" aria-hidden="true"></div>
+    <p class="boot-text">正在连接家庭额度看板…</p>
+  </div>
+
+  <!-- Auth / Family Passphrase View -->
+  <main id="auth-view" class="auth-view hidden" aria-labelledby="auth-title">
+    <div class="auth-card">
+      <div class="auth-header">
+        <div class="brand-badge" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+            <path d="M12 3L20 20H16.6L14.9 16.2H9.1L7.4 20H4L12 3ZM12 9.2L10.3 13.2H13.7L12 9.2Z" fill="currentColor"/>
+          </svg>
+        </div>
+        <div>
+          <h1 id="auth-title" class="auth-title">Antigravity 家庭额度看板</h1>
+          <p class="auth-subtitle">Google AI Ultra 20x 家庭共享额度监控</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="auth-form" autocomplete="on">
+        <label class="field-label" for="viewer-token-input">家庭口令</label>
+        <p class="auth-role-hint" id="auth-role-hint">
+          <span class="role-chip">成员口令</span>只读查看看板
+          <span class="role-chip role-chip-admin">管理员口令</span>可调整份额、管理成员与周期
+        </p>
+        <div class="password-input-wrap">
+          <input
+            id="viewer-token-input"
+            name="token"
+            type="password"
+            class="text-input"
+            placeholder="输入成员口令或管理员口令"
+            aria-describedby="auth-role-hint"
+            autocomplete="current-password"
+            required
+          >
+          <button type="button" id="toggle-token-vis" class="icon-btn-inline" aria-label="显示口令" aria-pressed="false" title="显示 / 隐藏口令">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+        </div>
+
+        <div id="auth-error" class="form-error hidden" role="alert"></div>
+
+        <button type="submit" id="login-submit-btn" class="btn btn-primary btn-block">
+          进入看板
+        </button>
+      </form>
+
+      <p class="auth-hint">
+        也可以收藏带口令的书签链接（<code>?token=口令</code>）免登录打开。打开后地址栏中的口令会被立即清除，并保存 30 天登录状态。
+      </p>
+    </div>
+  </main>
+
+  <!-- Main Dashboard View -->
+  <div id="dashboard-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-badge brand-badge-sm" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <path d="M12 3L20 20H16.6L14.9 16.2H9.1L7.4 20H4L12 3ZM12 9.2L10.3 13.2H13.7L12 9.2Z" fill="currentColor"/>
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <div class="brand-title-row">
+              <h1 class="brand-title">
+                <span class="hide-xs">Antigravity </span>家庭额度看板
+              </h1>
+              <span id="plan-badge" class="badge badge-accent hide-xs">Ultra 20x</span>
+              <span id="role-badge" class="badge badge-admin hide-xs hidden" title="当前以家庭管理员身份登录">管理员</span>
+            </div>
+            <p id="sync-meta-line" class="brand-meta">北京时间 (UTC+8) · 等待加载…</p>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button type="button" id="open-reset-modal-btn" class="btn btn-secondary btn-sm admin-only hidden" title="手动新开周期 / 撤销上次重置" aria-label="手动新开周期" aria-haspopup="dialog">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+              <path d="M3 3v5h5"/>
+            </svg>
+            <span class="hide-sm">手动新开周期</span>
+          </button>
+          <button type="button" id="open-admin-modal-btn" class="btn btn-secondary btn-sm admin-only hidden" title="家庭管理：配额份额、成员与 Token、满池容量、起算设置" aria-label="家庭管理" aria-haspopup="dialog">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+            <span class="hide-sm">家庭管理</span>
+          </button>
+          <span class="topbar-sep admin-only hidden" aria-hidden="true"></span>
+          <button type="button" id="refresh-btn" class="btn btn-ghost btn-sm btn-icon-sm" title="立即刷新数据" aria-label="刷新数据">
+            <svg id="refresh-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+              <path d="M21 3v6h-6"/>
+            </svg>
+          </button>
+          <button type="button" id="theme-toggle-btn" class="btn btn-ghost btn-sm btn-icon-sm" title="切换深色 / 浅色主题" aria-label="切换主题">
+            <span id="theme-icon" class="theme-icon" aria-hidden="true"></span>
+          </button>
+          <button type="button" id="logout-btn" class="btn btn-ghost btn-sm btn-icon-sm" title="退出登录" aria-label="退出登录">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+              <polyline points="16 17 21 12 16 7"/>
+              <line x1="21" y1="12" x2="9" y2="12"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-container">
+      <!-- Control Toolbar -->
+      <section class="toolbar" aria-label="视图筛选">
+        <div class="toolbar-group toolbar-ranges">
+          <div class="segmented" id="range-switcher" role="group" aria-label="时间范围">
+            <button type="button" class="seg-btn active" data-range="cycle" aria-pressed="true">本轮周期</button>
+            <button type="button" class="seg-btn" data-range="5h" aria-pressed="false">当前 5h</button>
+            <button type="button" class="seg-btn" data-range="today" aria-pressed="false">今天</button>
+            <button type="button" class="seg-btn" data-range="7d" aria-pressed="false">近 7 天</button>
+            <button type="button" class="seg-btn" data-range="30d" aria-pressed="false">近 30 天</button>
+          </div>
+          <div class="cycle-select-wrap">
+            <select id="history-cycle-select" class="select-pill" aria-label="查看历史周期">
+              <option value="">历史周期</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="toolbar-group toolbar-filters">
+          <div class="segmented" id="pool-filter" role="group" aria-label="额度池筛选">
+            <button type="button" class="seg-btn active" data-pool="all" aria-pressed="true">全部</button>
+            <button type="button" class="seg-btn" data-pool="gemini" aria-pressed="false"><span class="pool-glyph pool-glyph-gemini" aria-hidden="true"></span>Gemini</button>
+            <button type="button" class="seg-btn" data-pool="claude_gpt" aria-pressed="false"><span class="pool-glyph pool-glyph-claude_gpt" aria-hidden="true"></span>Claude &amp; GPT</button>
+          </div>
+
+          <div class="segmented" id="pool-mode-toggle" role="group" aria-label="额度池视图模式">
+            <button type="button" class="seg-btn active" data-pool-mode="shared" aria-pressed="true" title="全家共用一个 20x 额度池">共享池</button>
+            <button type="button" class="seg-btn" data-pool-mode="per_member" aria-pressed="false" title="按成员分别查看各自上报的额度快照">按成员</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Active historical cycle notice banner -->
+      <div id="history-banner" class="info-banner hidden" role="status">
+        <span id="history-banner-text" class="banner-text"></span>
+        <button type="button" id="exit-history-btn" class="btn btn-secondary btn-xs">返回本轮周期</button>
+      </div>
+
+      <!-- Error Banner -->
+      <div id="dashboard-error" class="error-banner hidden" role="alert">
+        <span id="dashboard-error-text" class="banner-text"></span>
+        <button type="button" id="retry-load-btn" class="btn btn-secondary btn-xs">重试</button>
+      </div>
+
+      <!-- Section 1: Hero Quota Pool Cards -->
+      <section class="section section-hero" aria-labelledby="section-pools-title">
+        <div class="section-header">
+          <div class="section-heading">
+            <h2 id="section-pools-title" class="section-title">家庭共享额度池</h2>
+            <p id="section-pools-subtitle" class="section-subtitle">官方 5 小时与周额度实时快照，倒计时按服务器时钟校准</p>
+          </div>
+          <div id="window-summary-pill" class="meta-pill"></div>
+        </div>
+        <div id="hero-pools-container" class="pools-grid" aria-live="off"></div>
+      </section>
+
+      <!-- Section 2: Family KPI Strip -->
+      <section class="section" aria-labelledby="section-kpi-title">
+        <h2 id="section-kpi-title" class="sr-only">家庭核心指标</h2>
+        <div id="kpi-strip" class="kpi-grid"></div>
+      </section>
+
+      <!-- Section 3: Full-Width Symmetric Quota Allocation (Interactive Donut + Red-Line Bullet Chart) -->
+      <section class="section section-analytics" aria-label="本周期成员额度占比">
+        <div class="card panel-allocation">
+          <div class="card-header">
+            <div class="card-heading">
+              <div class="card-title-row">
+                <h2 class="card-title" id="allocation-title">本周期成员额度占比</h2>
+                <span id="allocation-window-badge" class="badge badge-neutral">周额度</span>
+              </div>
+              <p class="card-subtitle" id="allocation-subtitle">按配额份额划分周满池额度 · 悬停甜甜圈分段或下方成员行查看实时明细</p>
+            </div>
+            <span id="allocation-shares-badge" class="badge badge-neutral"></span>
+          </div>
+          <div id="allocation-body" class="allocation-body"></div>
+        </div>
+      </section>
+
+      <!-- Section 4: Model Breakdown Table + Device Sync Health Panel -->
+      <section class="section section-details" aria-label="模型明细与设备同步健康">
+        <div class="card panel-models">
+          <div class="card-header">
+            <div class="card-heading">
+              <h2 class="card-title">模型用量明细</h2>
+              <p class="card-subtitle">点击表头排序 · 费用按公开 API 单价估算</p>
+            </div>
+            <span id="models-count-badge" class="badge badge-neutral">0 个模型</span>
+          </div>
+          <div class="token-legend" aria-label="Token 类型图例">
+            <span class="token-legend-item"><span class="tok-swatch tok-input" aria-hidden="true"></span>非缓存输入</span>
+            <span class="token-legend-item"><span class="tok-swatch tok-cache" aria-hidden="true"></span>缓存读取</span>
+            <span class="token-legend-item"><span class="tok-swatch tok-output" aria-hidden="true"></span>输出（含思考）</span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table" id="models-table">
+              <thead>
+                <tr>
+                  <th class="col-model" scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="model">模型</button></th>
+                  <th scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="pool">额度池</button></th>
+                  <th class="num" scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="calls">调用</button></th>
+                  <th class="num" scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="input_tokens"><span class="tok-swatch tok-input" aria-hidden="true"></span>非缓存输入</button></th>
+                  <th class="num" scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="cache_read_tokens"><span class="tok-swatch tok-cache" aria-hidden="true"></span>缓存读取</button></th>
+                  <th class="num" scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="output_tokens"><span class="tok-swatch tok-output" aria-hidden="true"></span>输出（含思考）</button></th>
+                  <th class="num" scope="col" aria-sort="descending"><button type="button" class="th-sort" data-sort="cost_usd">估算费用</button></th>
+                </tr>
+              </thead>
+              <tbody id="models-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card panel-devices">
+          <div class="card-header">
+            <div class="card-heading">
+              <h2 class="card-title">设备同步状态</h2>
+              <p class="card-subtitle">各成员常驻设备与 Google Colab 临时会话的上报情况</p>
+            </div>
+            <span id="devices-count-badge" class="badge badge-neutral">0 台设备</span>
+          </div>
+          <div id="devices-list" class="devices-list"></div>
+        </div>
+      </section>
+
+      <!-- Footer Disclaimer -->
+      <footer class="footer-disclaimer">
+        <p>
+          <strong>说明：</strong>估算费用（USD）与缓存节省额均按公开 API 阶段单价计算，仅供家庭成员分摊参考，<strong>不代表</strong> Google AI Ultra 20x 的官方额度扣减规则。
+          顶部额度池的 5 小时与周剩余百分比直接取自官方额度快照，即使有未安装监控的设备在使用，也能准确反映真实剩余。
+        </p>
+        <p class="footer-privacy">
+          隐私保护：只汇总数值统计、模型 ID 与额度百分比，不会上报提示词、代码内容、本地路径、会话 ID 或原始邮箱。
+        </p>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Manual Cycle Reset & Undo Modal -->
+  <div id="reset-modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title" aria-describedby="reset-modal-desc">
+      <div class="modal-header">
+        <div>
+          <h2 id="reset-modal-title" class="modal-title">手动新开周期</h2>
+          <p id="reset-modal-desc" class="modal-subtitle">Google 提前发福利重置周额度、或需要手动切分统计周期时使用。提交后统计立即按新周期重算。</p>
+        </div>
+        <button type="button" id="close-reset-modal-btn" class="icon-btn" aria-label="关闭弹窗">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <form id="manual-reset-form" class="modal-form">
+        <div class="form-row">
+          <label class="field-label" for="reset-scope-select">重置范围</label>
+          <select id="reset-scope-select" class="text-input">
+            <option value="all_pools">全部额度池（Gemini + Claude &amp; GPT）</option>
+            <option value="gemini">仅 Gemini</option>
+            <option value="claude_gpt">仅 Claude &amp; GPT</option>
+          </select>
+        </div>
+
+        <div id="reset-member-row" class="form-row hidden">
+          <label class="field-label" for="reset-member-select">目标成员（按成员模式）</label>
+          <select id="reset-member-select" class="text-input"></select>
+        </div>
+
+        <div class="form-row">
+          <label class="field-label" for="reset-time-input">新周期起点 <span class="field-hint">可选 · 北京时间 · 留空表示现在</span></label>
+          <input id="reset-time-input" type="datetime-local" class="text-input">
+        </div>
+
+        <div class="form-row">
+          <label class="field-label" for="reset-note-input">备注 <span class="field-hint">可选</span></label>
+          <input id="reset-note-input" type="text" maxlength="120" class="text-input" placeholder="例如：谷歌发福利，提前重置周额度">
+        </div>
+
+        <div id="reset-form-error" class="form-error hidden" role="alert"></div>
+
+        <div class="modal-actions">
+          <button type="button" id="cancel-reset-btn" class="btn btn-ghost">取消</button>
+          <button type="submit" id="confirm-reset-btn" class="btn btn-primary">确认新开周期</button>
+        </div>
+      </form>
+
+      <hr class="modal-divider">
+
+      <div class="undo-section">
+        <div class="undo-header">
+          <div>
+            <h3 class="undo-title">撤销上次重置</h3>
+            <p class="undo-desc">若系统误判了福利重置，或刚才误点了新开周期，可撤销最新一轮周期，并把统计并回上一轮。</p>
+          </div>
+        </div>
+        <div class="undo-controls">
+          <select id="undo-pool-select" class="text-input" aria-label="选择要撤销的额度池">
+            <option value="gemini">Gemini</option>
+            <option value="claude_gpt">Claude &amp; GPT</option>
+          </select>
+          <button type="button" id="undo-cycle-btn" class="btn btn-danger-outline">撤销上次重置</button>
+        </div>
+        <p id="undo-cycle-status" class="undo-status-hint" aria-live="polite"></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Admin Management Modal (admin role only) -->
+  <div id="admin-modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="admin-modal-title">
+      <div class="modal-header">
+        <div>
+          <h2 id="admin-modal-title" class="modal-title">家庭管理</h2>
+          <p class="modal-subtitle">只有管理员可见。修改保存后立即生效，看板会自动刷新。</p>
+        </div>
+        <button type="button" id="close-admin-modal-btn" class="icon-btn" aria-label="关闭家庭管理">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="tabs" id="admin-tabs" role="tablist" aria-label="管理分类">
+        <button type="button" class="tab-btn active" role="tab" id="admin-tab-shares" data-tab="shares" aria-controls="admin-panel-shares" aria-selected="true" tabindex="0">配额份额</button>
+        <button type="button" class="tab-btn" role="tab" id="admin-tab-members" data-tab="members" aria-controls="admin-panel-members" aria-selected="false" tabindex="-1">成员与 Token</button>
+        <button type="button" class="tab-btn" role="tab" id="admin-tab-capacity" data-tab="capacity" aria-controls="admin-panel-capacity" aria-selected="false" tabindex="-1">满池容量</button>
+        <button type="button" class="tab-btn" role="tab" id="admin-tab-settings" data-tab="settings" aria-controls="admin-panel-settings" aria-selected="false" tabindex="-1">周期与起算</button>
+      </div>
+
+      <div id="admin-status" class="admin-status hidden" role="status"></div>
+
+      <!-- Tab 1: Shares -->
+      <section id="admin-panel-shares" class="tab-panel" role="tabpanel" aria-labelledby="admin-tab-shares">
+        <div class="shares-toolbar">
+          <button type="button" id="shares-equalize-btn" class="btn btn-secondary btn-sm">一键均分</button>
+          <span class="shares-total">当前总份额 <strong id="shares-total" class="tnum">0x</strong></span>
+          <span id="shares-dirty-hint" class="shares-dirty hidden">有未保存的修改</span>
+        </div>
+        <p class="panel-hint">份额是相对权重：例如 5x / 5x / 10x 表示三人分别可用满池的 25% / 25% / 50%。右侧预览按当前周满池容量换算。</p>
+        <div id="shares-list" class="shares-list"></div>
+        <div class="modal-actions">
+          <button type="button" id="shares-reset-btn" class="btn btn-ghost" disabled>撤销修改</button>
+          <button type="button" id="shares-save-btn" class="btn btn-primary" disabled>保存份额分配</button>
+        </div>
+      </section>
+
+      <!-- Tab 2: Members & Tokens -->
+      <section id="admin-panel-members" class="tab-panel hidden" role="tabpanel" aria-labelledby="admin-tab-members">
+        <div id="admin-secret-panel" class="secret-panel hidden" role="region" aria-labelledby="admin-secret-title">
+          <div class="secret-head">
+            <h3 id="admin-secret-title" class="secret-title"></h3>
+            <button type="button" id="admin-secret-close-btn" class="icon-btn" aria-label="关闭并清除此密钥面板">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+          <p class="secret-warn">⚠️ Token 只显示这一次，关闭后无法再次查看。请立即复制给对应成员。</p>
+          <label class="field-label" for="admin-secret-token">成员 Token</label>
+          <div class="copy-row">
+            <input id="admin-secret-token" class="text-input mono" type="text" readonly>
+            <button type="button" class="btn btn-secondary btn-sm" data-copy-target="admin-secret-token">一键复制</button>
+          </div>
+          <label class="field-label" for="admin-secret-config">collector/config.json</label>
+          <div class="copy-row copy-row-block">
+            <textarea id="admin-secret-config" class="text-input mono config-box" rows="9" readonly></textarea>
+            <button type="button" class="btn btn-secondary btn-sm" data-copy-target="admin-secret-config">一键复制</button>
+          </div>
+        </div>
+
+        <div class="members-toolbar">
+          <span class="panel-hint">修改昵称、颜色或启用状态后点「保存」。轮换 Token 会让旧 Token 立即失效。</span>
+          <button type="button" id="admin-add-toggle-btn" class="btn btn-secondary btn-sm" aria-expanded="false" aria-controls="admin-add-form">+ 新增成员</button>
+        </div>
+
+        <form id="admin-add-form" class="add-member-form hidden" autocomplete="off" novalidate>
+          <div class="form-grid">
+            <div class="form-row">
+              <label class="field-label" for="add-member-id">成员 ID <span class="field-hint">小写字母/数字/_-，2–32 位</span></label>
+              <input id="add-member-id" class="text-input mono" type="text" required pattern="[a-z0-9_\-]{2,32}" maxlength="32" placeholder="例如 carol">
+            </div>
+            <div class="form-row">
+              <label class="field-label" for="add-member-name">显示名称</label>
+              <input id="add-member-name" class="text-input" type="text" required maxlength="64" placeholder="昵称或邮箱">
+            </div>
+            <div class="form-row">
+              <label class="field-label" for="add-member-shares">配额份额</label>
+              <input id="add-member-shares" class="text-input tnum" type="number" min="0.5" max="1000" step="0.5" value="5">
+            </div>
+            <div class="form-row">
+              <label class="field-label" for="add-member-color">头像颜色</label>
+              <input id="add-member-color" class="color-input" type="color" value="#0d9488">
+            </div>
+            <div class="form-row form-row-wide">
+              <label class="field-label" for="add-member-email">Google 邮箱 <span class="field-hint">可选 · 仅用于生成 config.json，不会保存到服务端</span></label>
+              <input id="add-member-email" class="text-input" type="email" maxlength="254" placeholder="name@gmail.com">
+            </div>
+          </div>
+          <div id="add-member-error" class="form-error hidden" role="alert"></div>
+          <div class="modal-actions">
+            <button type="button" id="admin-add-cancel-btn" class="btn btn-ghost">取消</button>
+            <button type="submit" id="admin-add-submit-btn" class="btn btn-primary">创建并生成 Token</button>
+          </div>
+        </form>
+
+        <div id="admin-members-list" class="admin-members-list"></div>
+      </section>
+
+      <!-- Tab 3: Pool capacity -->
+      <section id="admin-panel-capacity" class="tab-panel hidden" role="tabpanel" aria-labelledby="admin-tab-capacity">
+        <p class="panel-hint">等效满池容量（USD）用于把估算费用换算成「占满池百分比」。优先级：手动覆写 › 自动校准 › 默认基准。输入框留空表示不覆写。</p>
+        <div id="admin-capacity-list" class="capacity-list"></div>
+      </section>
+
+      <!-- Tab 4: Settings -->
+      <section id="admin-panel-settings" class="tab-panel hidden" role="tabpanel" aria-labelledby="admin-tab-settings">
+        <form id="admin-settings-form" class="modal-form">
+          <div class="form-row">
+            <label class="field-label" for="admin-tracking-start">统计起算时间 <span class="field-hint">北京时间 · 早于此时间的用量不计入</span></label>
+            <input id="admin-tracking-start" class="text-input" type="datetime-local" required>
+          </div>
+          <div class="form-row">
+            <label class="field-label" for="admin-pool-mode">默认额度池模式</label>
+            <select id="admin-pool-mode" class="text-input">
+              <option value="shared">共享池（全家共用一个 20x 额度池）</option>
+              <option value="per_member">按成员（各自独立额度）</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label class="field-label" for="admin-latest-version">最新采集器版本 <span class="field-hint">SemVer · 低于此版本的设备将显示「有新版」提醒</span></label>
+            <input id="admin-latest-version" class="text-input mono" type="text" maxlength="32" placeholder="1.3.0">
+          </div>
+          <div class="form-row">
+            <label class="field-label" for="admin-release-url">更新包 / Release 链接 <span class="field-hint">可选 · GitHub Releases 页面或 .zip 直链，供「一键更新」自动下载</span></label>
+            <input id="admin-release-url" class="text-input mono" type="url" maxlength="512" placeholder="https://github.com/owner/repo/releases/latest">
+          </div>
+          <div id="admin-settings-error" class="form-error hidden" role="alert"></div>
+          <div class="modal-actions modal-actions-split">
+            <button type="button" id="admin-open-reset-btn" class="btn btn-ghost">打开「手动新开周期」</button>
+            <button type="submit" id="admin-settings-save-btn" class="btn btn-primary">保存设置</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

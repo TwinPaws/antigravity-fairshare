@@ -1,0 +1,40 @@
+# Antigravity Family Quota Monitor — Cloudflare Worker Configuration Template
+#
+# Usage:
+#   1. Copy this file to `wrangler.toml` in the same directory:
+#        cp wrangler.example.toml wrangler.toml
+#   2. Create a D1 database:
+#        npx wrangler d1 create agy-family-quota-db
+#   3. Replace `YOUR_D1_DATABASE_ID` below with the returned UUID, and update
+#      `routes[0].pattern` to your own Cloudflare domain (or remove `routes`
+#      to deploy on the default `*.workers.dev` subdomain).
+#   4. Set your dashboard secrets via Wrangler (never commit secrets here):
+#        npx wrangler secret put FAMILY_VIEWER_TOKEN
+#        npx wrangler secret put FAMILY_ADMIN_TOKEN
+#        npx wrangler secret put SESSION_SIGNING_SECRET   # recommended: dedicated cookie HMAC secret
+
+name = "agy-family-quota"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# Production custom domain route (Cloudflare manages DNS & TLS automatically on deploy).
+# Replace with your own domain, or comment out to use workers.dev.
+routes = [
+  { pattern = "agy.example.com", custom_domain = true }
+]
+
+# Static SPA dashboard served from ./public; /api/* always executes the Worker first.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+# Cloudflare D1 database binding.
+[[d1_databases]]
+binding = "DB"
+database_name = "agy-family-quota-db"
+database_id = "YOUR_D1_DATABASE_ID"
+
+[vars]
+GROUP_TIMEZONE = "Asia/Shanghai"
+DEFAULT_POOL_MODE = "shared"

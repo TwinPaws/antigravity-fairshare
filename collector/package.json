@@ -1,0 +1,19 @@
+{
+  "name": "agy-family-collector",
+  "version": "1.3.0",
+  "description": "Zero-dependency local usage and quota collector for Antigravity Family Quota Monitor",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "agy-family-collect": "./bin/agy-family-collect.mjs",
+    "agy-family-doctor": "./bin/agy-family-doctor.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "collect": "node bin/agy-family-collect.mjs --once",
+    "doctor": "node bin/agy-family-doctor.mjs"
+  },
+  "dependencies": {}
+}

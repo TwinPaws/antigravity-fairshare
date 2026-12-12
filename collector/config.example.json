@@ -1,0 +1,15 @@
+{
+  "endpoint": "https://quota.example.com",
+  "token": "REPLACE_WITH_YOUR_MEMBER_INGEST_TOKEN",
+  "allowedAccounts": [
+    "your-family-google-account@gmail.com"
+  ],
+  "deviceLabel": "Office-Win",
+  "timezone": "Asia/Shanghai",
+  "trackingStartAt": "2026-12-10T00:00:00+08:00",
+  "syncDays": 7,
+  "source": "auto",
+  "copyDb": false,
+  "ephemeral": false,
+  "proxy": null
+}

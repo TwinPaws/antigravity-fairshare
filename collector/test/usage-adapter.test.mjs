@@ -1,0 +1,855 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { aggregateStepsToHourly, assertNoPiiLeak, buildIngestPayload } from '../lib/aggregator.mjs';
+import { createPricingCatalogFromObject } from '../lib/pricing.mjs';
+import {
+  collectUsageAndQuota,
+  compactRecentPoints,
+  extractCliStatusRateEstimates,
+  extractQuotaSnapshot,
+  extractSqliteUsage,
+  normalizeRateEstimate,
+  resolveStepQuotaBillingMs,
+  STEP_FLAGS,
+} from '../lib/usage-adapter.mjs';
+
+function createFixtureSqlite(dbPath, { schemaVersion = '1', conversations = [], steps = [] } = {}) {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE conversations (
+      cascade_id TEXT PRIMARY KEY,
+      lower_id TEXT NOT NULL UNIQUE,
+      is_archived INTEGER NOT NULL DEFAULT 0,
+      step_count INTEGER NOT NULL DEFAULT 0,
+      write_seq INTEGER NOT NULL DEFAULT 0,
+      updated_at_ms INTEGER NOT NULL DEFAULT 0,
+      meta_json TEXT NOT NULL
+    );
+    CREATE TABLE steps (
+      cascade_id TEXT NOT NULL,
+      pos INTEGER NOT NULL,
+      accounting_json TEXT NOT NULL,
+      detail_json TEXT,
+      PRIMARY KEY (cascade_id, pos)
+    );
+  `);
+  if (schemaVersion !== null) {
+    db.prepare('INSERT INTO ledger_meta (key, value) VALUES (?, ?)').run('schema_version', schemaVersion);
+  }
+  const insConv = db.prepare(
+    'INSERT INTO conversations (cascade_id, lower_id, updated_at_ms, meta_json) VALUES (?, ?, ?, ?)'
+  );
+  for (const c of conversations) {
+    insConv.run(c.cascadeId, c.cascadeId.toLowerCase(), c.updatedAtMs, JSON.stringify(c.meta || {}));
+  }
+  const insStep = db.prepare(
+    'INSERT INTO steps (cascade_id, pos, accounting_json) VALUES (?, ?, ?)'
+  );
+  for (const s of steps) {
+    insStep.run(s.cascadeId, s.pos, JSON.stringify(s.tuple));
+  }
+  db.close();
+}
+
+function makeTuple({
+  stepIndex = 0,
+  createdAtMs,
+  flags = STEP_FLAGS.COMPLETE,
+  modelKey = 'claude-sonnet-4-6',
+  responseModel = null,
+  apiProvider = 'anthropic',
+  displayName = 'Sonnet',
+  inputTokens = 1000,
+  cacheReadTokens = 5000,
+  outputTokens = 400,
+  thinkingTokens = 150,
+  totalDurationSec = 10,
+  accountOverride = null,
+}) {
+  return [
+    stepIndex,
+    createdAtMs,
+    flags,
+    modelKey,
+    responseModel,
+    apiProvider,
+    displayName,
+    'api',
+    1,
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+    thinkingTokens,
+    Math.max(0, outputTokens - thinkingTokens),
+    totalDurationSec,
+    50,
+    0.5,
+    'ok',
+    1,
+    accountOverride,
+    null,
+  ];
+}
+
+test('resolveStepQuotaBillingMs caps totalDurationSec at 600s', () => {
+  const base = 1796882400000;
+  assert.equal(resolveStepQuotaBillingMs(base, 12.5), base + 12500);
+  assert.equal(resolveStepQuotaBillingMs(base, 999), base + 600000);
+  assert.equal(resolveStepQuotaBillingMs(base, -5), base);
+  assert.equal(resolveStepQuotaBillingMs(base, null), base);
+});
+
+test('extractSqliteUsage filters multi-accounts, handles steps[19] switch, skips flags&128, preserves flags&2', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sqlite-test-'));
+  try {
+    const dbPath = path.join(tmpDir, 'trajectory_store.sqlite');
+    const tBase = Date.parse('2026-12-10T06:00:00Z'); // 2026-12-10 14:00 UTC+8
+
+    createFixtureSqlite(dbPath, {
+      conversations: [
+        { cascadeId: 'conv-family', updatedAtMs: tBase + 50000, meta: { accountName: 'Family.One@Gmail.com' } },
+        { cascadeId: 'conv-personal', updatedAtMs: tBase + 50000, meta: { accountName: 'personal@gmail.com' } },
+      ],
+      steps: [
+        // 1. Valid family step inherited from conv meta
+        { cascadeId: 'conv-family', pos: 0, tuple: makeTuple({ createdAtMs: tBase, inputTokens: 1000, totalDurationSec: 30 }) },
+        // 2. Mid-session switch to personal account via steps[19] -> MUST be excluded!
+        { cascadeId: 'conv-family', pos: 1, tuple: makeTuple({ createdAtMs: tBase + 1000, inputTokens: 9999, accountOverride: 'personal@gmail.com' }) },
+        // 3. Failed attempt (flags & 128) -> MUST be skipped!
+        { cascadeId: 'conv-family', pos: 2, tuple: makeTuple({ createdAtMs: tBase + 2000, flags: STEP_FLAGS.FAILED_ATTEMPT | STEP_FLAGS.COMPLETE, inputTokens: 8888 }) },
+        // 4. Image gen step (flags & 2) -> MUST be included with flags intact
+        { cascadeId: 'conv-family', pos: 3, tuple: makeTuple({ createdAtMs: tBase + 3000, flags: STEP_FLAGS.IMAGE_GEN | STEP_FLAGS.COMPLETE, modelKey: 'gemini-3-pro-image', inputTokens: 500, outputTokens: 200 }) },
+        // 5. Personal conversation, step 0 belongs to personal -> excluded
+        { cascadeId: 'conv-personal', pos: 0, tuple: makeTuple({ createdAtMs: tBase + 4000, inputTokens: 7777 }) },
+        // 6. Personal conversation, mid-session switch TO family via steps[19] -> MUST be included!
+        { cascadeId: 'conv-personal', pos: 1, tuple: makeTuple({ createdAtMs: tBase + 5000, inputTokens: 300, totalDurationSec: 1200, accountOverride: 'family.one@gmail.com' }) },
+      ],
+    });
+
+    const result = extractSqliteUsage({
+      dbPath,
+      allowedAccounts: ['family.one@gmail.com'],
+      effectiveMinMs: tBase - 3600000,
+      copyDb: true,
+    });
+
+    assert.equal(result.status, 'ok');
+    assert.equal(result.usedSnapshotCopy, true);
+    assert.equal(result.steps.length, 3);
+    assert.equal(result.stats.skippedFailed, 1);
+    assert.equal(result.stats.skippedAccount, 2);
+
+    // Check billingMs offset & cap (step 0: +30s, step 6: +600s cap)
+    assert.equal(result.steps[0].billingMs, tBase + 30000);
+    assert.equal(result.steps[1].flags & STEP_FLAGS.IMAGE_GEN, STEP_FLAGS.IMAGE_GEN);
+    assert.equal(result.steps[2].billingMs, tBase + 5000 + 600000);
+    assert.equal(result.steps[2].inputTokens, 300);
+
+    // Ensure snapshot temp directories were cleaned up
+    const leftoverTmp = fs
+      .readdirSync(os.tmpdir())
+      .filter((name) => name.startsWith('agy-family-db-'));
+    // Note: another parallel test might not exist here since tests run sequentially per file, check no files left
+    assert.equal(leftoverTmp.length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('extractSqliteUsage returns schema_warn gracefully when ledger_meta.schema_version drifts', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-schema-warn-'));
+  try {
+    const dbPath = path.join(tmpDir, 'trajectory_store.sqlite');
+    createFixtureSqlite(dbPath, { schemaVersion: '2' });
+
+    const res = extractSqliteUsage({
+      dbPath,
+      allowedAccounts: ['family@gmail.com'],
+    });
+    assert.equal(res.status, 'schema_warn');
+    assert.equal(res.schemaVersion, '2');
+    assert.deepEqual(res.steps, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('extractQuotaSnapshot & compactRecentPoints preserve >=5% bonus-reset jumps within 48 points', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-quota-test-'));
+  try {
+    const nowMs = Date.parse('2026-12-10T12:00:00Z');
+    const historyPath = path.join(tmpDir, 'account_quota_history.json');
+
+    // Generate 120 points over the last 24h (one every 12 minutes), with a bonus weekly jump at index 70
+    const points = [];
+    for (let i = 0; i < 120; i += 1) {
+      const ts = nowMs - (119 - i) * 12 * 60 * 1000;
+      const remWk = i < 70 ? 70 - i * 0.2 : 98 - (i - 70) * 0.1;
+      points.push([ts, 80 - (i % 20), Number(remWk.toFixed(2))]);
+    }
+    // Also add an old point > 24h ago that must be filtered out
+    points.unshift([nowMs - 26 * 3600 * 1000, 99, 99]);
+
+    const compacted = compactRecentPoints(points, nowMs, 48);
+    assert.ok(compacted.length <= 48, `Expected <= 48 points, got ${compacted.length}`);
+    assert.ok(compacted.every((pt) => pt[0] >= nowMs - 86400000));
+    // Verify the exact jump point (ts at i=70) AND its predecessor (i=69) were preserved
+    const jumpTs = nowMs - (119 - 70) * 12 * 60 * 1000;
+    const prevJumpTs = nowMs - (119 - 69) * 12 * 60 * 1000;
+    assert.ok(compacted.some((pt) => pt[0] === jumpTs), 'Jump point must be preserved');
+    assert.ok(compacted.some((pt) => pt[0] === prevJumpTs), 'Pre-jump point must be preserved');
+
+    // Write full account_quota_history.json with personal + family account
+    fs.writeFileSync(
+      historyPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        updatedAt: new Date(nowMs - 60000).toISOString(),
+        accounts: {
+          'personal@gmail.com': {
+            updatedAtMs: nowMs,
+            latestSnapshot: {
+              fetchedAt: new Date(nowMs).toISOString(),
+              pools: [{ poolKey: 'gemini', poolLabel: 'Gemini', remainingPct: 10, weeklyRemainingPct: 10 }],
+            },
+          },
+          'Family@Gmail.com': {
+            updatedAtMs: nowMs - 120000,
+            pools: {
+              Gemini: { label: 'Gemini', reset5hMs: nowMs + 7200000, resetWeeklyMs: nowMs + 5 * 86400000, points },
+              'Claude & GPT': { label: 'Claude & GPT', reset5hMs: nowMs + 3600000, resetWeeklyMs: nowMs + 5 * 86400000, points: [[nowMs - 600000, 64, 78]] },
+            },
+            latestSnapshot: {
+              fetchedAt: new Date(nowMs - 60000).toISOString(),
+              tierId: 'ultra_20x',
+              tierName: 'Ultra 20x',
+              tierMultiplier: 20,
+              planName: 'Google AI Ultra',
+              pools: [
+                { poolKey: 'gemini', poolLabel: 'Gemini', remainingPct: 82, weeklyRemainingPct: 91.5 },
+                { poolKey: 'claude-gpt', poolLabel: 'Claude & GPT', remainingPct: 64, weeklyRemainingPct: 78 },
+              ],
+            },
+          },
+        },
+      })
+    );
+
+    const extracted = extractQuotaSnapshot({
+      quotaHistoryPath: historyPath,
+      allowedAccounts: ['family@gmail.com'],
+      nowMs,
+    });
+    assert.equal(extracted.found, true);
+    assert.equal(extracted.matchedAccountCount, 1);
+    assert.equal(extracted.snapshot.is_stale, false);
+    assert.equal(extracted.snapshot.tier.tier_multiplier, 20);
+    assert.equal(extracted.snapshot.pools.length, 2);
+    assert.equal(extracted.snapshot.pools[0].pool_key, 'gemini');
+    assert.equal(extracted.snapshot.pools[0].remaining_5h_pct, 82);
+    assert.equal(extracted.snapshot.pools[0].reset_5h_ms, nowMs + 7200000);
+    assert.ok(extracted.snapshot.pools[0].recent_points.length <= 48);
+    assert.equal(extracted.snapshot.pools[1].pool_key, 'claude_gpt');
+    assert.equal(extracted.snapshot.pools[1].remaining_weekly_pct, 78);
+
+    // Check stale threshold (> 6 hours)
+    const staleExtracted = extractQuotaSnapshot({
+      quotaHistoryPath: historyPath,
+      allowedAccounts: ['family@gmail.com'],
+      nowMs: nowMs + 7 * 3600 * 1000,
+    });
+    assert.equal(staleExtracted.snapshot.is_stale, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('collectUsageAndQuota falls back gracefully to cli-fallback in headless Colab when SQLite is absent', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cli-fallback-'));
+  try {
+    const nowMs = Date.parse('2026-12-10T10:00:00Z');
+    const res = collectUsageAndQuota({
+      source: 'auto',
+      dbPath: path.join(tmpDir, 'nonexistent.sqlite'),
+      quotaHistoryPath: path.join(tmpDir, 'nonexistent-quota.json'),
+      pluginDir: tmpDir,
+      allowedAccounts: ['family@gmail.com'],
+      effectiveMinMs: Date.parse('2026-12-10T00:00:00+08:00'),
+      nowMs,
+      cliRunner: () =>
+        JSON.stringify({
+          days: [
+            {
+              date: '2026-12-10',
+              models: [
+                {
+                  modelId: 'claude-sonnet-4-6',
+                  calls: 5,
+                  inputTokens: 12000,
+                  cacheReadTokens: 80000,
+                  outputTokens: 3000,
+                  thinkingTokens: 1000,
+                },
+              ],
+            },
+          ],
+        }),
+    });
+
+    assert.equal(res.accountMode, 'assumed_single_account');
+    assert.equal(res.syncStatus, 'cli_fallback');
+    assert.equal(res.usage.steps.length, 1);
+    assert.equal(res.usage.steps[0].callsOverride, 5);
+    assert.equal(res.quota.snapshot, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function makeCliStatusSnapshotFixture(nowMs, overrides = {}) {
+  return {
+    updatedAtMs: nowMs - 10000,
+    runningCount: 1,
+    waitingCascadeIds: ['secret-cascade-id-123'],
+    activeConversation:
+      overrides.activeConversation !== undefined
+        ? overrides.activeConversation
+        : {
+            cascadeId: '00000000-0000-4000-8000-000000000001',
+            email: 'family.ultra@gmail.com',
+          },
+    quotas: {
+      meta: {
+        fetchedAtMs: nowMs - 30000,
+        hasOfficialData: true,
+        isStale: false,
+        refreshFailed: false,
+        error: null,
+        ...(overrides.meta || {}),
+      },
+      pools: overrides.pools || [
+        {
+          poolKey: 'Gemini',
+          poolLabel: 'Gemini',
+          family: 'Gemini',
+          rateEstimate: {
+            rate5hPctPerUsd: 0.1667,
+            rateWeeklyPctPerUsd: 0.0417,
+            eqFull5hUsd: 600,
+            eqFullWeeklyUsd: 2400,
+            eqFull5hTokens: 728056305,
+            eqFullWeeklyTokens: 3827418756,
+            samples5h: 46,
+            samplesWeekly: 36,
+            source5h: 'calibrated',
+            sourceWeekly: 'calibrated',
+            models: [{ model: 'Gemini 4 Neon', eqFull5hUsd: 600, email: 'leak@gmail.com' }],
+          },
+        },
+        {
+          poolKey: 'Claude & GPT',
+          poolLabel: 'Claude & GPT',
+          family: 'Claude & GPT',
+          rateEstimate: {
+            rate5hPctPerUsd: 4.073,
+            rateWeeklyPctPerUsd: 2.0366,
+            eqFull5hUsd: 24.6,
+            eqFullWeeklyUsd: 49.1,
+            samples5h: 55,
+            samplesWeekly: 57,
+            source5h: 'calibrated',
+            sourceWeekly: 'calibrated',
+            models: [{ model: 'Claude Opus 5.5', eqFullWeeklyUsd: 49.1 }],
+          },
+        },
+      ],
+    },
+  };
+}
+
+function makeQuotaHistoryFixture(nowMs, { familyUpdatedAtMs, personalUpdatedAtMs = null }) {
+  const accounts = {
+    'Family.Ultra@Gmail.com': {
+      updatedAtMs: familyUpdatedAtMs,
+      pools: {
+        Gemini: {
+          label: 'Gemini',
+          reset5hMs: nowMs + 7200000,
+          resetWeeklyMs: nowMs + 5 * 86400000,
+          points: [[familyUpdatedAtMs, 98.9, 84.4]],
+        },
+        'Claude & GPT': {
+          label: 'Claude & GPT',
+          reset5hMs: nowMs + 3600000,
+          resetWeeklyMs: nowMs + 5 * 86400000,
+          points: [[familyUpdatedAtMs, 74, 84.1]],
+        },
+      },
+      latestSnapshot: {
+        fetchedAt: familyUpdatedAtMs,
+        tierId: 'ultra_20x',
+        tierName: 'Google AI Ultra',
+        tierMultiplier: 20,
+        planName: 'Google AI Ultra',
+        pools: [
+          { poolKey: 'gemini', poolLabel: 'Gemini', remainingPct: 98.9, weeklyRemainingPct: 84.4 },
+          { poolKey: 'claude-gpt', poolLabel: 'Claude & GPT', remainingPct: 74, weeklyRemainingPct: 84.1 },
+        ],
+      },
+    },
+  };
+
+  if (personalUpdatedAtMs !== null) {
+    accounts['personal.pro@gmail.com'] = {
+      updatedAtMs: personalUpdatedAtMs,
+      pools: {
+        Gemini: { label: 'Gemini', points: [[personalUpdatedAtMs, 50, 50]] },
+      },
+      latestSnapshot: {
+        fetchedAt: personalUpdatedAtMs,
+        tierName: 'Google AI Pro',
+        pools: [{ poolKey: 'gemini', poolLabel: 'Gemini', remainingPct: 50, weeklyRemainingPct: 50 }],
+      },
+    };
+  }
+
+  return {
+    schemaVersion: 1,
+    updatedAt: new Date(nowMs - 10000).toISOString(),
+    accounts,
+  };
+}
+
+test('extractQuotaSnapshot attaches calibrated rate_estimate for matching family account and passes assertNoPiiLeak', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-rate-est-ok-'));
+  try {
+    const nowMs = Date.parse('2026-12-12T04:00:00Z');
+    const historyPath = path.join(tmpDir, 'account_quota_history.json');
+    const cliStatusPath = path.join(tmpDir, 'cli-status-snapshot.json');
+
+    // Family account updated MORE recently than personal Pro account -> SAFE to attach!
+    fs.writeFileSync(
+      historyPath,
+      JSON.stringify(
+        makeQuotaHistoryFixture(nowMs, {
+          familyUpdatedAtMs: nowMs - 20000,
+          personalUpdatedAtMs: nowMs - 3600000,
+        })
+      )
+    );
+    fs.writeFileSync(cliStatusPath, JSON.stringify(makeCliStatusSnapshotFixture(nowMs)));
+
+    const extracted = extractQuotaSnapshot({
+      quotaHistoryPath: historyPath,
+      allowedAccounts: ['family.ultra@gmail.com'],
+      nowMs,
+    });
+
+    assert.equal(extracted.found, true);
+    assert.equal(extracted.snapshot.pools.length, 2);
+
+    const gemini = extracted.snapshot.pools.find((p) => p.pool_key === 'gemini');
+    const claude = extracted.snapshot.pools.find((p) => p.pool_key === 'claude_gpt');
+
+    assert.deepEqual(gemini.rate_estimate, {
+      eq_full_5h_usd: 600,
+      eq_full_weekly_usd: 2400,
+      rate_5h_pct_per_usd: 0.1667,
+      rate_weekly_pct_per_usd: 0.0417,
+      samples_5h: 46,
+      samples_weekly: 36,
+      source_5h: 'calibrated',
+      source_weekly: 'calibrated',
+    });
+    assert.equal('models' in gemini.rate_estimate, false);
+
+    assert.deepEqual(claude.rate_estimate, {
+      eq_full_5h_usd: 24.6,
+      eq_full_weekly_usd: 49.1,
+      rate_5h_pct_per_usd: 4.073,
+      rate_weekly_pct_per_usd: 2.0366,
+      samples_5h: 55,
+      samples_weekly: 57,
+      source_5h: 'calibrated',
+      source_weekly: 'calibrated',
+    });
+
+    // Build full ingest payload and verify allowlist + PII guard pass
+    const payload = buildIngestPayload({
+      device: {
+        device_id: 'win-test01',
+        device_label: 'Win-PC',
+        os: 'win32',
+        is_ephemeral: false,
+        account_mode: 'verified_account',
+        collector_version: '1.0.0',
+        usage_monitor_version: '1.6.2',
+        sync_status: 'ok',
+        sync_note: null,
+      },
+      syncWindow: { from_bucket_ms: nowMs - 3600000, to_bucket_ms: nowMs },
+      hourly: [],
+      quotaSnapshot: extracted.snapshot,
+      sentAtMs: nowMs,
+    });
+
+    assert.deepEqual(payload.quota_snapshot.pools[0].rate_estimate, gemini.rate_estimate);
+    assert.deepEqual(payload.quota_snapshot.pools[1].rate_estimate, claude.rate_estimate);
+    assert.equal(
+      assertNoPiiLeak(payload, {
+        forbiddenEmails: [
+          'family.ultra@gmail.com',
+          'personal.pro@gmail.com',
+          'should-never-leak@gmail.com',
+          'leak@gmail.com',
+        ],
+        forbiddenStrings: ['00000000-0000-4000-8000-000000000001', 'secret-cascade-id-123'],
+      }),
+      true
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('extractQuotaSnapshot anti-contamination guard omits rate_estimate when non-family account updated more recently or at same time', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-rate-est-guard-'));
+  try {
+    const nowMs = Date.parse('2026-12-12T04:00:00Z');
+    const historyPath = path.join(tmpDir, 'account_quota_history.json');
+    const cliStatusPath = path.join(tmpDir, 'cli-status-snapshot.json');
+
+    // cli-status-snapshot has personal Pro $100/wk values
+    fs.writeFileSync(
+      cliStatusPath,
+      JSON.stringify(
+        makeCliStatusSnapshotFixture(nowMs, {
+          pools: [
+            {
+              poolKey: 'Gemini',
+              poolLabel: 'Gemini',
+              rateEstimate: {
+                eqFull5hUsd: 25,
+                eqFullWeeklyUsd: 100,
+                rate5hPctPerUsd: 4,
+                rateWeeklyPctPerUsd: 1,
+                samples5h: 20,
+                samplesWeekly: 20,
+                source5h: 'calibrated',
+                sourceWeekly: 'calibrated',
+              },
+            },
+          ],
+        })
+      )
+    );
+
+    // Case 1: personal account updated MORE recently than family account
+    fs.writeFileSync(
+      historyPath,
+      JSON.stringify(
+        makeQuotaHistoryFixture(nowMs, {
+          familyUpdatedAtMs: nowMs - 120000,
+          personalUpdatedAtMs: nowMs - 10000,
+        })
+      )
+    );
+    const resMoreRecent = extractQuotaSnapshot({
+      quotaHistoryPath: historyPath,
+      allowedAccounts: ['family.ultra@gmail.com'],
+      nowMs,
+    });
+    assert.equal(resMoreRecent.snapshot.pools.length, 2);
+    for (const pool of resMoreRecent.snapshot.pools) {
+      assert.equal('rate_estimate' in pool, false, 'Must omit rate_estimate when personal account is more recent');
+    }
+
+    // Case 2: personal account updated at the EXACT SAME timestamp (tie)
+    fs.writeFileSync(
+      historyPath,
+      JSON.stringify(
+        makeQuotaHistoryFixture(nowMs, {
+          familyUpdatedAtMs: nowMs - 10000,
+          personalUpdatedAtMs: nowMs - 10000,
+        })
+      )
+    );
+    const resTie = extractQuotaSnapshot({
+      quotaHistoryPath: historyPath,
+      allowedAccounts: ['family.ultra@gmail.com'],
+      nowMs,
+    });
+    for (const pool of resTie.snapshot.pools) {
+      assert.equal('rate_estimate' in pool, false, 'Must omit rate_estimate on timestamp tie with non-family account');
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('extractQuotaSnapshot omits rate_estimate gracefully when cli-status-snapshot.json is missing, stale, failed, corrupt, or uncalibrated', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-rate-est-stale-'));
+  try {
+    const nowMs = Date.parse('2026-12-12T04:00:00Z');
+    const historyPath = path.join(tmpDir, 'account_quota_history.json');
+    const cliStatusPath = path.join(tmpDir, 'cli-status-snapshot.json');
+
+    fs.writeFileSync(
+      historyPath,
+      JSON.stringify(makeQuotaHistoryFixture(nowMs, { familyUpdatedAtMs: nowMs - 10000 }))
+    );
+
+    // 1. Missing cli-status-snapshot.json
+    const resMissing = extractQuotaSnapshot({
+      quotaHistoryPath: historyPath,
+      allowedAccounts: ['family.ultra@gmail.com'],
+      nowMs,
+    });
+    assert.equal(resMissing.snapshot.pools.length, 2);
+    assert.equal('rate_estimate' in resMissing.snapshot.pools[0], false);
+
+    // 2. isStale: true
+    fs.writeFileSync(
+      cliStatusPath,
+      JSON.stringify(makeCliStatusSnapshotFixture(nowMs, { meta: { isStale: true } }))
+    );
+    const resIsStale = extractQuotaSnapshot({
+      quotaHistoryPath: historyPath,
+      allowedAccounts: ['family.ultra@gmail.com'],
+      nowMs,
+    });
+    assert.equal('rate_estimate' in resIsStale.snapshot.pools[0], false);
+
+    // 3. refreshFailed: true
+    fs.writeFileSync(
+      cliStatusPath,
+      JSON.stringify(makeCliStatusSnapshotFixture(nowMs, { meta: { refreshFailed: true } }))
+    );
+    const resRefreshFailed = extractQuotaSnapshot({
+      quotaHistoryPath: historyPath,
+      allowedAccounts: ['family.ultra@gmail.com'],
+      nowMs,
+    });
+    assert.equal('rate_estimate' in resRefreshFailed.snapshot.pools[0], false);
+
+    // 4. fetchedAtMs older than 6 hours
+    fs.writeFileSync(
+      cliStatusPath,
+      JSON.stringify(
+        makeCliStatusSnapshotFixture(nowMs, {
+          meta: { fetchedAtMs: nowMs - 7 * 3600 * 1000, isStale: false, refreshFailed: false },
+        })
+      )
+    );
+    const resOldFetch = extractQuotaSnapshot({
+      quotaHistoryPath: historyPath,
+      allowedAccounts: ['family.ultra@gmail.com'],
+      nowMs,
+    });
+    assert.equal('rate_estimate' in resOldFetch.snapshot.pools[0], false);
+
+    // 5. Corrupt JSON
+    fs.writeFileSync(cliStatusPath, '{not valid json');
+    const resCorrupt = extractQuotaSnapshot({
+      quotaHistoryPath: historyPath,
+      allowedAccounts: ['family.ultra@gmail.com'],
+      nowMs,
+    });
+    assert.equal(resCorrupt.snapshot.pools.length, 2);
+    assert.equal('rate_estimate' in resCorrupt.snapshot.pools[0], false);
+
+    // 6. Partial calibration & bounds check: Gemini has only weekly calibrated; Claude & GPT uncalibrated
+    fs.writeFileSync(
+      cliStatusPath,
+      JSON.stringify(
+        makeCliStatusSnapshotFixture(nowMs, {
+          pools: [
+            {
+              poolKey: 'Gemini',
+              poolLabel: 'Gemini',
+              rateEstimate: {
+                eqFull5hUsd: 600,
+                eqFullWeeklyUsd: 2400,
+                rate5hPctPerUsd: 0.1667,
+                rateWeeklyPctPerUsd: 0.0417,
+                samples5h: 2,
+                samplesWeekly: 36,
+                source5h: 'default',
+                sourceWeekly: 'calibrated',
+              },
+            },
+            {
+              poolKey: 'Claude & GPT',
+              poolLabel: 'Claude & GPT',
+              rateEstimate: {
+                eqFull5hUsd: 0.5, // below [1, 1000000]
+                eqFullWeeklyUsd: 2000000, // above [1, 1000000]
+                samples5h: 10,
+                samplesWeekly: 10,
+                source5h: 'calibrated',
+                sourceWeekly: 'calibrated',
+              },
+            },
+          ],
+        })
+      )
+    );
+    const resPartial = extractQuotaSnapshot({
+      quotaHistoryPath: historyPath,
+      allowedAccounts: ['family.ultra@gmail.com'],
+      nowMs,
+    });
+    const gemini = resPartial.snapshot.pools.find((p) => p.pool_key === 'gemini');
+    const claude = resPartial.snapshot.pools.find((p) => p.pool_key === 'claude_gpt');
+    assert.deepEqual(gemini.rate_estimate, {
+      eq_full_5h_usd: null,
+      eq_full_weekly_usd: 2400,
+      rate_5h_pct_per_usd: null,
+      rate_weekly_pct_per_usd: 0.0417,
+      samples_5h: null,
+      samples_weekly: 36,
+      source_5h: null,
+      source_weekly: 'calibrated',
+    });
+    assert.equal('rate_estimate' in claude, false);
+
+    // Direct helper check: samples >= 5 qualifies even if source !== 'calibrated'
+    const bySamples = normalizeRateEstimate({
+      eqFull5hUsd: 300,
+      rate5hPctPerUsd: 0.3333,
+      samples5h: 5,
+      source5h: 'estimated',
+      eqFullWeeklyUsd: null,
+      samplesWeekly: 0,
+      sourceWeekly: 'none',
+    });
+    assert.equal(bySamples.eq_full_5h_usd, 300);
+    assert.equal(bySamples.samples_5h, 5);
+    assert.equal(bySamples.source_5h, 'estimated');
+    assert.equal(bySamples.eq_full_weekly_usd, null);
+
+    // Direct helper check: empty map when path is null
+    assert.equal(extractCliStatusRateEstimates({ cliStatusSnapshotPath: null, nowMs }).size, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('extractSqliteUsage learns modelKey -> responseModel for compaction steps with empty responseModel', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-learn-model-'));
+  try {
+    const dbPath = path.join(tmpDir, 'trajectory_store.sqlite');
+    const tBase = Date.parse('2026-12-12T12:00:00Z'); // 2026-12-12 20:00 UTC+8
+
+    createFixtureSqlite(dbPath, {
+      conversations: [
+        { cascadeId: 'conv-neon', updatedAtMs: tBase + 60000, meta: { accountName: 'family@gmail.com' } },
+      ],
+      steps: [
+        // Older normal step (even outside effectiveMinMs window!) teaches M532 -> gemini-4-neon
+        {
+          cascadeId: 'conv-neon',
+          pos: 0,
+          tuple: makeTuple({
+            createdAtMs: tBase - 7200000,
+            flags: STEP_FLAGS.COMPLETE,
+            modelKey: 'MODEL_PLACEHOLDER_M532',
+            responseModel: 'gemini-4-neon',
+            apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+            displayName: 'Gemini 4 Neon (High)',
+          }),
+        },
+        // Compaction step inside window with empty responseModel -> should inherit gemini-4-neon
+        {
+          cascadeId: 'conv-neon',
+          pos: 1,
+          tuple: makeTuple({
+            createdAtMs: tBase + 10000,
+            flags: STEP_FLAGS.COMPACTION | STEP_FLAGS.COMPLETE,
+            modelKey: 'MODEL_PLACEHOLDER_M532',
+            responseModel: '',
+            apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+            displayName: '',
+            inputTokens: 20000,
+            cacheReadTokens: 480000,
+            outputTokens: 1000,
+            thinkingTokens: 0,
+          }),
+        },
+        // Hostile/PII-looking responseModel must NOT be learned
+        {
+          cascadeId: 'conv-neon',
+          pos: 2,
+          tuple: makeTuple({
+            createdAtMs: tBase - 3600000,
+            flags: STEP_FLAGS.COMPLETE,
+            modelKey: 'MODEL_PLACEHOLDER_BAD',
+            responseModel: 'leak@gmail.com',
+            apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+          }),
+        },
+        {
+          cascadeId: 'conv-neon',
+          pos: 3,
+          tuple: makeTuple({
+            createdAtMs: tBase + 20000,
+            flags: STEP_FLAGS.COMPACTION | STEP_FLAGS.COMPLETE,
+            modelKey: 'MODEL_PLACEHOLDER_BAD',
+            responseModel: '',
+            apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
+          }),
+        },
+      ],
+    });
+
+    const extracted = extractSqliteUsage({
+      dbPath,
+      allowedAccounts: ['family@gmail.com'],
+      effectiveMinMs: tBase,
+    });
+
+    assert.equal(extracted.status, 'ok');
+    assert.equal(extracted.steps.length, 2);
+    assert.equal(extracted.steps[0].modelKey, 'MODEL_PLACEHOLDER_M532');
+    assert.equal(extracted.steps[0].responseModel, 'gemini-4-neon');
+    assert.equal(extracted.steps[1].modelKey, 'MODEL_PLACEHOLDER_BAD');
+    assert.equal(extracted.steps[1].responseModel, null);
+
+    // Verify compaction step prices cleanly with unpriced_calls = 0 and passes assertNoPiiLeak
+    const catalog = createPricingCatalogFromObject({
+      pricing: {
+        'gemini-4-neon': { input: 3, cache: 0.15, output: 15, short: 'neon-4', family: 'Gemini' },
+      },
+      placeholders: {},
+    });
+    const hourly = aggregateStepsToHourly([extracted.steps[0]], catalog, { effectiveMinMs: tBase });
+    const payload = buildIngestPayload({
+      hourly,
+      device: {
+        device_id: 'win-test001',
+        device_label: 'Test-PC',
+        os: 'win32',
+        is_ephemeral: false,
+        account_mode: 'verified_account',
+        collector_version: '1.3.0',
+        usage_monitor_version: '1.6.2',
+        last_sync_status: 'ok',
+      },
+      syncWindow: { from_bucket_ms: tBase, to_bucket_ms: tBase + 3600000 },
+    });
+    assertNoPiiLeak(payload);
+    assert.equal(payload.hourly.length, 1);
+    assert.equal(payload.hourly[0].totals.unpriced_calls, 0);
+    assert.equal(payload.hourly[0].models[0].model_id, 'gemini-4-neon');
+    assert.equal(payload.hourly[0].models[0].pool_key, 'gemini');
+    assert.ok(payload.hourly[0].totals.cost_usd > 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

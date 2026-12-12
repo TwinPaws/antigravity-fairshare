@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  classifyPoolKey,
+  createPricingCatalogFromObject,
+  loadPricingCatalog,
+  priceStep,
+} from '../lib/pricing.mjs';
+
+test('loadPricingCatalog prefers fresher remote_pricing_cache.json over pricing-catalog.json', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pricing-test-'));
+  try {
+    const pluginPath = path.join(tmpDir, 'pricing-catalog.json');
+    const remotePath = path.join(tmpDir, 'remote_pricing_cache.json');
+
+    fs.writeFileSync(
+      pluginPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        updatedAt: '2026-12-01T00:00:00Z',
+        pricing: { 'claude-sonnet-4-6': { input: 3, cache: 0.3, output: 15, short: 'sonnet', family: 'Claude' } },
+      })
+    );
+    fs.writeFileSync(
+      remotePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        updatedAt: '2026-12-10T00:00:00Z',
+        pricing: { 'claude-sonnet-4-6': { input: 4, cache: 0.4, output: 20, short: 'sonnet-new', family: 'Claude' } },
+      })
+    );
+
+    const cat = loadPricingCatalog({ pluginPricingPath: pluginPath, remotePricingPath: remotePath });
+    assert.equal(cat.source, 'remote-cache');
+    assert.equal(cat.pricing['claude-sonnet-4-6'].input, 4);
+
+    // When plugin catalog is newer, prefer plugin catalog
+    fs.writeFileSync(
+      pluginPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        updatedAt: '2026-12-12T00:00:00Z',
+        pricing: { 'claude-sonnet-4-6': { input: 3.5, cache: 0.35, output: 16, short: 'sonnet-plugin', family: 'Claude' } },
+      })
+    );
+    const cat2 = loadPricingCatalog({ pluginPricingPath: pluginPath, remotePricingPath: remotePath });
+    assert.equal(cat2.source, 'plugin-catalog');
+    assert.equal(cat2.pricing['claude-sonnet-4-6'].input, 3.5);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('priceStep resolves phases, imageOutput (flags & 2), placeholders, costUsd and savedCostUsd', () => {
+  const catalog = createPricingCatalogFromObject({
+    schemaVersion: 1,
+    updatedAt: '2026-12-10T00:00:00Z',
+    placeholders: {
+      MODEL_PLACEHOLDER_M26: { modelId: 'gemini-3-pro-image' },
+    },
+    pricing: {
+      'claude-sonnet-4-6': {
+        input: 3,
+        cache: 0.3,
+        output: 15,
+        short: 'sonnet',
+        family: 'Claude',
+        phases: [
+          { until: '2026-12-10T00:00:00Z', input: 2, cache: 0.2, output: 10 },
+          { from: '2026-12-10T00:00:00Z', input: 3, cache: 0.3, output: 15 },
+        ],
+      },
+      'gemini-3-pro-image': {
+        input: 1.25,
+        cache: 0.3125,
+        output: 10,
+        imageOutput: 120,
+        short: 'g3-img',
+        family: 'Gemini',
+      },
+    },
+  });
+
+  // Phase 1 (before 2026-12-10T00:00:00Z)
+  const p1 = priceStep(
+    {
+      modelKey: 'claude-sonnet-4-6',
+      flags: 4,
+      inputTokens: 1_000_000,
+      cacheReadTokens: 1_000_000,
+      outputTokens: 500_000,
+      billingMs: Date.parse('2026-12-09T23:59:59Z'),
+    },
+    catalog
+  );
+  assert.equal(p1.priced, true);
+  assert.equal(p1.poolKey, 'claude_gpt');
+  assert.ok(Math.abs(p1.costUsd - (2 + 0.2 + 5)) < 1e-9);
+  assert.ok(Math.abs(p1.savedCostUsd - (2 - 0.2)) < 1e-9);
+
+  // Phase 2 (on/after 2026-12-10T00:00:00Z)
+  const p2 = priceStep(
+    {
+      modelKey: 'claude-sonnet-4-6-thinking', // tests fallback suffix stripping
+      flags: 4,
+      inputTokens: 1_000_000,
+      cacheReadTokens: 1_000_000,
+      outputTokens: 500_000,
+      billingMs: Date.parse('2026-12-10T00:00:00Z'),
+    },
+    catalog
+  );
+  assert.equal(p2.modelId, 'claude-sonnet-4-6');
+  assert.equal(p2.priced, true);
+  assert.ok(Math.abs(p2.costUsd - (3 + 0.3 + 7.5)) < 1e-9);
+  assert.ok(Math.abs(p2.savedCostUsd - (3 - 0.3)) < 1e-9);
+
+  // Placeholder + imageOutput (flags & 2)
+  const imgStep = priceStep(
+    {
+      modelKey: 'MODEL_PLACEHOLDER_M26',
+      flags: 2 | 4, // IMAGE_GEN | COMPLETE
+      inputTokens: 100_000,
+      cacheReadTokens: 0,
+      outputTokens: 10_000,
+      billingMs: Date.parse('2026-12-10T10:00:00Z'),
+    },
+    catalog
+  );
+  assert.equal(imgStep.modelId, 'gemini-3-pro-image');
+  assert.equal(imgStep.modelShort, 'g3-img');
+  assert.equal(imgStep.poolKey, 'gemini');
+  assert.equal(imgStep.isImageGen, true);
+  // 0.1 * 1.25 + 0.01 * 120 = 0.125 + 1.2 = 1.325
+  assert.ok(Math.abs(imgStep.costUsd - 1.325) < 1e-9);
+
+  // Same model WITHOUT flags & 2 uses standard output rate (10)
+  const textStep = priceStep(
+    {
+      modelKey: 'MODEL_PLACEHOLDER_M26',
+      flags: 4,
+      inputTokens: 100_000,
+      cacheReadTokens: 0,
+      outputTokens: 10_000,
+      billingMs: Date.parse('2026-12-10T10:00:00Z'),
+    },
+    catalog
+  );
+  // 0.1 * 1.25 + 0.01 * 10 = 0.225
+  assert.ok(Math.abs(textStep.costUsd - 0.225) < 1e-9);
+});
+
+test('classifyPoolKey maps catalog family and unpriced fallbacks accurately', () => {
+  assert.equal(classifyPoolKey({ family: 'Gemini' }, 'x', ''), 'gemini');
+  assert.equal(classifyPoolKey({ family: 'Claude' }, 'x', ''), 'claude_gpt');
+  assert.equal(classifyPoolKey({ family: 'GPT' }, 'x', ''), 'claude_gpt');
+
+  // Unpriced heuristics
+  assert.equal(classifyPoolKey(null, 'gemini-4-argon-high', null), 'gemini');
+  assert.equal(classifyPoolKey(null, 'orchestrator-carbon', null), 'gemini');
+  assert.equal(classifyPoolKey(null, 'claude-opus-4-6', null), 'claude_gpt');
+  assert.equal(classifyPoolKey(null, 'gpt-5-codex', null), 'claude_gpt');
+  assert.equal(classifyPoolKey(null, 'o3-mini', null), 'claude_gpt');
+  assert.equal(classifyPoolKey(null, 'custom-local-llama', 'ollama'), 'other');
+});
