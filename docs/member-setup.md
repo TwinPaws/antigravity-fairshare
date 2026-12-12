@@ -18,7 +18,7 @@
    - **步骤 2**：自动调用 `agy-family-doctor.mjs --show-accounts --offline --json` 扫描本机 `usage-monitor` 中的 Google 账号，显示编号列表（如 `[1] your-family@gmail.com`），直接回车或输入序号即可（若本机尚未产生账本，可直接手输邮箱）。
    - **步骤 3**：粘贴管理员私发给你的个人 `Token`。
    - **步骤 4**：确认设备名称（默认为当前电脑主机名；如同时在公司电脑、家里笔记本两台设备使用，请起不同的名字以便看板区分，后端会自动叠加两台设备的用量）。
-5. 向导会自动生成 `collector\config.json`，注册无黑框闪烁的静默计划任务（每 **10 分钟**运行一次，支持电池运行与唤醒补跑），运行环境自检，并立即回填自 `2026-12-10` 起的 20x 历史数据。
+5. 向导会自动生成 `collector\config.json`，注册无黑框闪烁的静默计划任务（每 **10 分钟**运行一次，支持电池运行与唤醒补跑），运行环境自检，并立即按配置的起算日期回填历史数据。
 
 **Windows 常用双击入口**：
 - **`Windows一键安装.bat`**：首次安装或更新定时任务
@@ -251,18 +251,18 @@ curl https://<你的自定义域名>/api/v1/health
 
 ## 四、常用运维与排查
 
-### 1. 手动回填自 `2026-12-10` 起的 20x 历史数据
+### 1. 手动回填指定日期起的历史数据
 
-正常定时任务每次同步最近 7 天滚动窗口（幂等覆盖，不会重复计算）。如需手动从 20x 激活日起全量回填：
+正常定时任务每次同步最近 7 天滚动窗口（幂等覆盖，不会重复计算）。如需手动从家庭组激活日期起全量回填（将 `YYYY-MM-DD` 替换为你的起算日期）：
 
 ```bash
-node collector/bin/agy-family-collect.mjs --once --since 2026-12-10 --jitter 0
+node collector/bin/agy-family-collect.mjs --once --since YYYY-MM-DD --jitter 0
 ```
 
 若只想本地演练查看待上报摘要（不发网络请求）：
 
 ```bash
-node collector/bin/agy-family-collect.mjs --once --dry-run --since 2026-12-10
+node collector/bin/agy-family-collect.mjs --once --dry-run --since YYYY-MM-DD
 ```
 
 ### 2. 多设备使用同一家庭成员账号
