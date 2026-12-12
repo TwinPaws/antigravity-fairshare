@@ -1,6 +1,6 @@
 # Antigravity FairShare
 
-面向 Google AI Ultra 20x 家庭组的双池额度与配额占比监控看板。按重置周期将 `Gemini` 与 `Claude & GPT` 两个共享池分开核算，并按成员份额（如 `5x / 5x / 10x`）划定各自配额，让当前周期内每位组员的共享池消耗占比、个人配额进度与预警/超额状态一目了然。
+面向 Google AI Ultra 20x 家庭组的双池额度与配额占比监控看板。按成员份额（如 `5x / 5x / 10x`）划定各自配额，让当前周期内每位组员的共享池消耗占比、个人配额进度与预警/超额状态一目了然，并按重置周期将 `Gemini` 与 `Claude & GPT` 两个共享池分开核算。
 
 本项目不另行估算用量，而是直接只读复用 [`yuhuan-dev/antigravity-usage-monitor`](https://github.com/yuhuan-dev/antigravity-usage-monitor) 的本地 SQLite 账本与官方池校准数据，在此之上完成多人汇总与周期切分。本地采集器为纯 Node.js（0 第三方依赖，仅上传脱敏汇总数值）；后端自托管于 Cloudflare Workers + D1，免费计划即可运行。
 
