@@ -1,10 +1,10 @@
 # Antigravity FairShare
 
-Google AI Ultra 20x 家庭组额度监控与按份拆账看板，基于 [`yuhuan-dev/antigravity-usage-monitor`](https://github.com/yuhuan-dev/antigravity-usage-monitor) 的本地账本开发。
+基于 [`yuhuan-dev/antigravity-usage-monitor`](https://github.com/yuhuan-dev/antigravity-usage-monitor) 本地账本的 Google AI Ultra 20x 家庭组额度监控与份额拆账看板。
 
-当初写这个项目，是因为和朋友拼 Ultra 20x 家庭组时，看了一圈其他监控工具总觉得额度估算不太靠谱，反倒是自己平时一直在用的 `antigravity-usage-monitor` 本地账本挺准、挺顺手。于是干脆直接在它的 SQLite 账本基础上加了一层家庭组汇总和份额拆账（比如 `5x / 5x / 10x`），把 `Gemini` 和 `Claude & GPT` 两个池子分开算，让拼车的每个人都能清楚看到共享池用了多少、各自还剩多少。
+本项目不另行估算用量，而是直接只读复用 `antigravity-usage-monitor` 的本地 SQLite 账本与官方池校准数据，在此之上补齐家庭组多人汇总、`Gemini` / `Claude & GPT` 双池独立核算，以及按成员份额（如 `5x / 5x / 10x`）拆分的进度视图，让共享池消耗对每位组员透明可见。
 
-实现尽量保持简单：本地采集器是纯 Node.js（0 第三方依赖，只读本地账本，只上传汇总数字，不碰对话和隐私）；后端直接部署在自己的 Cloudflare Workers + D1 上，免费套餐即可 `$0` 运行。
+本地采集器为纯 Node.js（0 第三方依赖，仅上传脱敏后的汇总数值）；后端自托管于 Cloudflare Workers + D1，免费计划即可运行。
 
 ---
 
