@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const COLLECTOR_VERSION = '1.3.0';
+export const COLLECTOR_VERSION = '1.3.1';
 export const SCHEMA_VERSION = 1;
 export const DEFAULT_ENDPOINT = 'https://quota.example.com';
 export const DEFAULT_TIMEZONE = 'Asia/Shanghai';

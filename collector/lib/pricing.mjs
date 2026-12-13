@@ -127,14 +127,23 @@ function lookupCandidate(raw, catalog) {
   const exact = catalog._pricingLower?.get(lower);
   if (exact) return exact;
 
-  // Fallback suffix stripping: -thinking, -preview, -latest, date suffixes like -20250514 / @20250514
+  // Fallback suffix/infix stripping:
+  // - version tags (@...), -tiered infix (e.g. gemini-4-hydrogen-tiered-high -> gemini-4-hydrogen-high),
+  //   -thinking/-preview/-latest, 8-digit dates, and effort suffixes (-(xhigh|high|medium|low|minimal))
+  const withoutAt = lower.replace(/@[0-9a-z._-]+$/, '');
+  const withoutTiered = withoutAt.replace(/-tiered(?=-|$)/, '');
+  const stripEffort = (s) => s.replace(/-(xhigh|high|medium|low|minimal)$/, '');
   const variants = [
-    lower.replace(/@[0-9a-z._-]+$/, ''),
+    withoutAt,
+    withoutTiered,
     lower.replace(/-(thinking|preview|latest)$/, ''),
     lower.replace(/-\d{8}$/, ''),
     lower.replace(/-(thinking|preview|latest)-\d{8}$/, ''),
     lower.replace(/-\d{8}-(thinking|preview)$/, ''),
     lower.replace(/-(thinking|preview)$/, '').replace(/-(thinking|preview)$/, ''),
+    stripEffort(withoutAt),
+    stripEffort(withoutTiered),
+    stripEffort(withoutTiered).replace(/-(thinking|preview|latest)$/, ''),
   ];
 
   for (const variant of variants) {

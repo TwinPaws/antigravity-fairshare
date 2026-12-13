@@ -166,3 +166,80 @@ test('classifyPoolKey maps catalog family and unpriced fallbacks accurately', ()
   assert.equal(classifyPoolKey(null, 'o3-mini', null), 'claude_gpt');
   assert.equal(classifyPoolKey(null, 'custom-local-llama', 'ollama'), 'other');
 });
+
+test('priceStep resolves -tiered-<effort> and unknown effort suffixes via fallback matching', () => {
+  const catalog = createPricingCatalogFromObject({
+    schemaVersion: 1,
+    updatedAt: '2026-12-12T00:00:00Z',
+    pricing: {
+      'gemini-4-hydrogen-high': { input: 1.5, cache: 0.075, output: 7.5, short: 'hydrogen-4-high', family: 'Gemini' },
+      'gemini-4-hydrogen-xhigh': { input: 1.5, cache: 0.075, output: 7.5, short: 'hydrogen-4-xhigh', family: 'Gemini' },
+      'gemini-4-hydrogen-tiered': { input: 1.5, cache: 0.075, output: 7.5, short: 'hydrogen-4', family: 'Gemini' },
+      'gemini-4-future': { input: 2, cache: 0.1, output: 10, short: 'future-4', family: 'Gemini' },
+    },
+  });
+
+  // MODEL_PLACEHOLDER_M530 -> responseModel gemini-4-hydrogen-tiered-high -> gemini-4-hydrogen-high
+  const m530 = priceStep(
+    {
+      modelKey: 'MODEL_PLACEHOLDER_M530',
+      responseModel: 'gemini-4-hydrogen-tiered-high',
+      flags: 44,
+      inputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      outputTokens: 1_000_000,
+    },
+    catalog
+  );
+  assert.equal(m530.priced, true);
+  assert.equal(m530.modelId, 'gemini-4-hydrogen-high');
+  assert.equal(m530.modelShort, 'hydrogen-4-high');
+  assert.equal(m530.poolKey, 'gemini');
+  assert.ok(Math.abs(m530.costUsd - 9.0) < 1e-9);
+
+  // MODEL_PLACEHOLDER_M531 -> responseModel gemini-4-hydrogen-tiered-xhigh -> gemini-4-hydrogen-xhigh
+  const m531 = priceStep(
+    {
+      modelKey: 'MODEL_PLACEHOLDER_M531',
+      responseModel: 'gemini-4-hydrogen-tiered-xhigh',
+      flags: 44,
+      inputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+    },
+    catalog
+  );
+  assert.equal(m531.priced, true);
+  assert.equal(m531.modelId, 'gemini-4-hydrogen-xhigh');
+  assert.equal(m531.modelShort, 'hydrogen-4-xhigh');
+
+  // Catalog only has -tiered base (no -minimal variant) -> strips effort suffix to -tiered
+  const mMin = priceStep(
+    {
+      modelKey: 'MODEL_PLACEHOLDER_M599',
+      responseModel: 'gemini-4-hydrogen-tiered-minimal',
+      flags: 44,
+      inputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+    },
+    catalog
+  );
+  assert.equal(mMin.priced, true);
+  assert.equal(mMin.modelId, 'gemini-4-hydrogen-tiered');
+
+  // Catalog only has base model -> strips both -tiered and effort suffix
+  const mFuture = priceStep(
+    {
+      modelKey: 'MODEL_PLACEHOLDER_M600',
+      responseModel: 'gemini-4-future-tiered-xhigh',
+      flags: 44,
+      inputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+    },
+    catalog
+  );
+  assert.equal(mFuture.priced, true);
+  assert.equal(mFuture.modelId, 'gemini-4-future');
+});

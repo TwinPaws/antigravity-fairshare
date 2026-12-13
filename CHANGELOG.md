@@ -4,6 +4,13 @@ All notable changes to **Antigravity Family Group Quota Monitor** are documented
 
 ---
 
+## [v1.3.1] — 2026-12-14
+
+### Fixed
+- **Tiered & Effort-Suffixed Model Pricing Fallback (`collector/lib/pricing.mjs`)**: Added `-tiered` infix stripping (e.g., `gemini-4-hydrogen-tiered-high` → `gemini-4-hydrogen-high`, `gemini-4-hydrogen-tiered-xhigh` → `gemini-4-hydrogen-xhigh`) and reasoning effort suffix fallback (`-(xhigh|high|medium|low|minimal)`) in `lookupCandidate()`, eliminating `unpriced_calls` on `MODEL_PLACEHOLDER_M530` / `MODEL_PLACEHOLDER_M531` and future tiered model variants when upstream `pricing-catalog.json` omits combined keys.
+
+---
+
 ## [v1.3.0] — 2026-12-12
 
 ### Added
