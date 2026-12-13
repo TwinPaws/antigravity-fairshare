@@ -2207,6 +2207,15 @@ describe('v1.1 Admin Management API (/api/v1/admin/*)', () => {
       });
       assert.equal(clearUrl.res.status, 200);
       assert.equal(clearUrl.json.settings.release_download_url, '');
+
+      // Stale older latest_collector_version in D1 auto-advances to deployed Worker version
+      await env.DB.prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES ('latest_collector_version', '1.0.0', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).bind(nowMs).run();
+      const healthFloor = await callApi(env, '/api/v1/health', { nowMs });
+      assert.equal(healthFloor.res.status, 200);
+      assert.equal(healthFloor.json.latest_collector_version, healthFloor.json.version);
     } finally {
       env.DB.close();
     }

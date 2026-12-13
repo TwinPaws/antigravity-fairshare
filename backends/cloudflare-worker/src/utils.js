@@ -235,6 +235,21 @@ export function normalizeSemver(raw) {
   return SEMVER_RE.test(cleaned) ? cleaned : null;
 }
 
+export function compareSemver(a, b) {
+  const na = normalizeSemver(a);
+  const nb = normalizeSemver(b);
+  if (!na || !nb) return 0;
+  const [coreA, preA] = na.split('-', 2);
+  const [coreB, preB] = nb.split('-', 2);
+  const partsA = coreA.split('.').map(Number);
+  const partsB = coreB.split('.').map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    if (partsA[i] !== partsB[i]) return partsA[i] > partsB[i] ? 1 : -1;
+  }
+  if (Boolean(preA) !== Boolean(preB)) return preA ? -1 : 1;
+  return 0;
+}
+
 export function normalizeReleaseUrl(raw) {
   if (raw === null || raw === '') return '';
   if (typeof raw !== 'string') return null;
@@ -276,7 +291,9 @@ export async function loadAppSettings(env) {
         }
       } else if (row.key === 'latest_collector_version') {
         const ver = normalizeSemver(String(row.value || ''));
-        if (ver) defaults.latest_collector_version = ver;
+        if (ver && compareSemver(ver, defaults.latest_collector_version) > 0) {
+          defaults.latest_collector_version = ver;
+        }
       } else if (row.key === 'release_download_url') {
         const url = normalizeReleaseUrl(String(row.value ?? ''));
         if (url !== null) defaults.release_download_url = url;
