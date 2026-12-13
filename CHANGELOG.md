@@ -81,6 +81,9 @@ All notable changes to **Antigravity Family Group Quota Monitor** are documented
 
 ## Roadmap (Planned / Extension Points)
 
+- **v1.4 — Signed Release Integrity & Opt-In Background Auto-Update**:
+  - Add optional `release_sha256` (64-hex) to `app_settings`, `/api/v1/health`, and Admin Settings (zero D1 schema migration), and verify downloaded ZIP integrity in both `scripts/update-windows.ps1` and `scripts/update-unix.sh` (`-ExpectedSha256` / `--expected-sha256`).
+  - Add opt-in `autoUpdate` (default `false`) and optional `autoUpdateRepo` pinning in `collector/config.json`: after a successful `--once` sync, when `health.latest_collector_version > COLLECTOR_VERSION` and `release_sha256` matches, silently invoke the platform updater (`windowsHide: true`, `-SkipSync`) with failure cooldown (`state.json`) so the next scheduled run seamlessly starts on the new version.
 - **v2.0 — Quota Threshold & Over-Share Push Alerts** *(hook already reserved)*:
   - Implement `afterIngestHook(env, ctx, summary)` in `backends/cloudflare-worker/src/ingest.js` to send Feishu / WeChat / Telegram webhook notifications when a shared pool drops below 20% or a member crosses 80% / 100% of their allocated share (with cooldown deduplication).
 - **v2.1 — Historical Cycle Comparison**:
