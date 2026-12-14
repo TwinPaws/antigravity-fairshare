@@ -6,11 +6,44 @@ import {
   jsonResponse,
   loadAppSettings,
   readJsonBody,
+  resolveModelWeightRow,
 } from './utils.js';
 
 const SHARED_MEMBER_ID = '__shared__';
 const DRIFT_TOLERANCE_MS = 3600000; // 1 hour
 const MAX_FUTURE_RESET_MS = 300000; // 5 minutes
+
+function isMissingSnapshotColErr(err) {
+  return /no such column.*weights_snapshot_json/i.test(String(err?.message || err));
+}
+
+/**
+ * Builds a frozen JSON map `{ [series_key]: effective_multiplier }` from the
+ * current model_quota_weights rows for `poolKey`. Returns '{}' if empty or
+ * table does not yet exist.
+ */
+export async function buildPoolWeightsSnapshotJson(db, poolKey) {
+  const res = await db
+    .prepare(
+      `SELECT pool_key, series_key, model_label,
+              auto_multiplier, auto_samples, auto_device_count, auto_observed_at_ms,
+              override_multiplier
+       FROM model_quota_weights
+       WHERE pool_key = ?
+       ORDER BY series_key ASC`,
+    )
+    .bind(poolKey)
+    .all()
+    .catch(() => ({ results: [] }));
+
+  const snapshot = {};
+  for (const row of res?.results || []) {
+    if (!row?.series_key) continue;
+    const resolved = resolveModelWeightRow(row);
+    snapshot[resolved.series_key] = resolved.effective_multiplier;
+  }
+  return JSON.stringify(snapshot);
+}
 
 export function isBonusResetJump(prevRemPct, newRemPct) {
   if (typeof prevRemPct !== 'number' || typeof newRemPct !== 'number') return false;
@@ -231,11 +264,9 @@ export async function evaluateAutoCycleTransition(
     incoming.reset_weekly_ms != null && incoming.reset_weekly_ms > newCycleStartMs
       ? incoming.reset_weekly_ms
       : null;
+  const weightsSnapshotJson = await buildPoolWeightsSnapshotJson(db, poolKey);
 
-  await db.batch([
-    db
-      .prepare('UPDATE quota_cycles SET cycle_end_ms = ? WHERE cycle_id = ?')
-      .bind(newCycleStartMs, activeCycle.cycle_id),
+  const insertNewCycleStmt = () =>
     db
       .prepare(
         `INSERT INTO quota_cycles (
@@ -258,8 +289,24 @@ export async function evaluateAutoCycleTransition(
         triggeredByMember || null,
         note,
         nowMs,
-      ),
-  ]);
+      );
+
+  try {
+    await db.batch([
+      db
+        .prepare('UPDATE quota_cycles SET cycle_end_ms = ?, weights_snapshot_json = ? WHERE cycle_id = ?')
+        .bind(newCycleStartMs, weightsSnapshotJson, activeCycle.cycle_id),
+      insertNewCycleStmt(),
+    ]);
+  } catch (err) {
+    if (!isMissingSnapshotColErr(err)) throw err;
+    await db.batch([
+      db
+        .prepare('UPDATE quota_cycles SET cycle_end_ms = ? WHERE cycle_id = ?')
+        .bind(newCycleStartMs, activeCycle.cycle_id),
+      insertNewCycleStmt(),
+    ]);
+  }
 
   const opened = await db
     .prepare(
@@ -383,46 +430,64 @@ export async function handleManualCycleReset(request, env, nowMs = Date.now()) {
       quotaRow?.reset_weekly_ms != null && quotaRow.reset_weekly_ms > resetAtMs
         ? quotaRow.reset_weekly_ms
         : null;
+    const weightsSnapshotJson = await buildPoolWeightsSnapshotJson(env.DB, poolKey);
 
     plans.push({
       poolKey,
       activeCycle,
       prevRemainingPct: quotaRow?.remaining_weekly_pct ?? null,
       expectedResetMs,
+      weightsSnapshotJson,
     });
   }
 
-  const stmts = [];
-  for (const plan of plans) {
-    stmts.push(
-      env.DB.prepare('UPDATE quota_cycles SET cycle_end_ms = ? WHERE cycle_id = ?').bind(
-        resetAtMs,
-        plan.activeCycle.cycle_id,
-      ),
-    );
-    stmts.push(
-      env.DB.prepare(
-        `INSERT INTO quota_cycles (
-           scope_type, member_id, pool_key, cycle_number,
-           cycle_start_ms, expected_reset_ms, cycle_end_ms,
-           open_reason, prev_remaining_pct, new_remaining_pct,
-           triggered_by_member, note, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'manual_reset', ?, NULL, 'admin', ?, ?)`,
-      ).bind(
-        scopeType,
-        targetMemberId,
-        plan.poolKey,
-        Number(plan.activeCycle.cycle_number) + 1,
-        resetAtMs,
-        plan.expectedResetMs,
-        plan.prevRemainingPct,
-        note,
-        nowMs,
-      ),
-    );
-  }
+  const buildManualResetStmts = (includeSnapshot) => {
+    const list = [];
+    for (const plan of plans) {
+      if (includeSnapshot) {
+        list.push(
+          env.DB
+            .prepare('UPDATE quota_cycles SET cycle_end_ms = ?, weights_snapshot_json = ? WHERE cycle_id = ?')
+            .bind(resetAtMs, plan.weightsSnapshotJson, plan.activeCycle.cycle_id),
+        );
+      } else {
+        list.push(
+          env.DB.prepare('UPDATE quota_cycles SET cycle_end_ms = ? WHERE cycle_id = ?').bind(
+            resetAtMs,
+            plan.activeCycle.cycle_id,
+          ),
+        );
+      }
+      list.push(
+        env.DB.prepare(
+          `INSERT INTO quota_cycles (
+             scope_type, member_id, pool_key, cycle_number,
+             cycle_start_ms, expected_reset_ms, cycle_end_ms,
+             open_reason, prev_remaining_pct, new_remaining_pct,
+             triggered_by_member, note, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'manual_reset', ?, NULL, 'admin', ?, ?)`,
+        ).bind(
+          scopeType,
+          targetMemberId,
+          plan.poolKey,
+          Number(plan.activeCycle.cycle_number) + 1,
+          resetAtMs,
+          plan.expectedResetMs,
+          plan.prevRemainingPct,
+          note,
+          nowMs,
+        ),
+      );
+    }
+    return list;
+  };
 
-  await env.DB.batch(stmts);
+  try {
+    await env.DB.batch(buildManualResetStmts(true));
+  } catch (err) {
+    if (!isMissingSnapshotColErr(err)) throw err;
+    await env.DB.batch(buildManualResetStmts(false));
+  }
 
   const cyclesOpened = [];
   for (const plan of plans) {
@@ -512,12 +577,22 @@ export async function handleManualCycleUndo(request, env) {
   }
 
   // Delete active cycle first to preserve partial unique index idx_cycles_one_active
-  await env.DB.batch([
-    env.DB.prepare('DELETE FROM quota_cycles WHERE cycle_id = ?').bind(activeCycle.cycle_id),
-    env.DB.prepare('UPDATE quota_cycles SET cycle_end_ms = NULL WHERE cycle_id = ?').bind(
-      prevCycle.cycle_id,
-    ),
-  ]);
+  try {
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM quota_cycles WHERE cycle_id = ?').bind(activeCycle.cycle_id),
+      env.DB
+        .prepare('UPDATE quota_cycles SET cycle_end_ms = NULL, weights_snapshot_json = NULL WHERE cycle_id = ?')
+        .bind(prevCycle.cycle_id),
+    ]);
+  } catch (err) {
+    if (!isMissingSnapshotColErr(err)) throw err;
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM quota_cycles WHERE cycle_id = ?').bind(activeCycle.cycle_id),
+      env.DB.prepare('UPDATE quota_cycles SET cycle_end_ms = NULL WHERE cycle_id = ?').bind(
+        prevCycle.cycle_id,
+      ),
+    ]);
+  }
 
   return jsonResponse({
     ok: true,

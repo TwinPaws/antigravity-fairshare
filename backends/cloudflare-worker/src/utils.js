@@ -31,6 +31,20 @@ export const MAX_CAPACITY_USD = 1000000;
 export const MIN_QUOTA_SHARES = 0.5;
 export const MAX_QUOTA_SHARES = 1000;
 export const DEFAULT_QUOTA_SHARES = 5;
+export const MIN_MODEL_MULTIPLIER = 0.1;
+export const MAX_MODEL_MULTIPLIER = 20;
+export const MODEL_MULTIPLIER_WINDOW_MS = 7 * DAY_MS;
+export const SERIES_KEY_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
+
+const MODE_PAREN_SUFFIX_RE =
+  /\s*\((?:extra[\s-]*low|xhigh|high|medium|low|minimal|max|thinking|preview|fast)\)\s*$/i;
+const SERIES_TIER_SUFFIX_RE =
+  /-(?:extra-low|tiered|xhigh|high|medium|low|minimal|max|thinking|preview|worker-agy)$/;
+const MODEL_SERIES_ALIASES = Object.freeze({
+  'gemini-pro-orchestrator': 'orchestrator-carbon',
+  'gemini-pro-orchestrator-neon': 'orchestrator-neon',
+  'gemini-pro-orchestrator-argon': 'orchestrator-argon',
+});
 
 export const SECURITY_HEADERS = Object.freeze({
   'X-Content-Type-Options': 'nosniff',
@@ -136,6 +150,89 @@ export function isValidCapacityUsd(v) {
 
 export function isValidQuotaShares(v) {
   return typeof v === 'number' && Number.isFinite(v) && v >= MIN_QUOTA_SHARES && v <= MAX_QUOTA_SHARES;
+}
+
+export function isValidModelMultiplier(v) {
+  return (
+    typeof v === 'number' &&
+    Number.isFinite(v) &&
+    v >= MIN_MODEL_MULTIPLIER &&
+    v <= MAX_MODEL_MULTIPLIER
+  );
+}
+
+/**
+ * Canonical model series key normalizer (100% aligned with collector):
+ *  (a) Strip trailing thinking/mode parentheticals only (keeps e.g. "(Carbon)")
+ *  (b) Lowercase and collapse non-[a-z0-9] runs into single '-', trim edge '-'
+ *  (c) Normalize historical orchestrator aliases
+ *  (d) Repeatedly strip trailing tier suffixes while remaining length >= 3
+ */
+export function resolveModelSeriesKey(rawModelOrLabel) {
+  if (typeof rawModelOrLabel !== 'string') return '';
+  let s = rawModelOrLabel.trim();
+  if (!s) return '';
+  while (MODE_PAREN_SUFFIX_RE.test(s)) {
+    s = s.replace(MODE_PAREN_SUFFIX_RE, '').trim();
+  }
+  s = s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!s) return '';
+  if (Object.prototype.hasOwnProperty.call(MODEL_SERIES_ALIASES, s)) {
+    s = MODEL_SERIES_ALIASES[s];
+  }
+  while (SERIES_TIER_SUFFIX_RE.test(s)) {
+    const stripped = s.replace(SERIES_TIER_SUFFIX_RE, '');
+    if (stripped.length < 3) break;
+    s = stripped;
+  }
+  if (Object.prototype.hasOwnProperty.call(MODEL_SERIES_ALIASES, s)) {
+    s = MODEL_SERIES_ALIASES[s];
+  }
+  return s;
+}
+
+export function computeMedian(values) {
+  if (!Array.isArray(values) || values.length === 0) return null;
+  const sorted = values.filter((v) => typeof v === 'number' && Number.isFinite(v)).sort((a, b) => a - b);
+  if (sorted.length === 0) return null;
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) {
+    return sorted[mid];
+  }
+  return (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+export function resolveModelWeightRow(row) {
+  const overrideRaw = row?.override_multiplier != null ? Number(row.override_multiplier) : null;
+  const overrideMult = overrideRaw != null && isValidModelMultiplier(overrideRaw) ? roundTo(overrideRaw, 2) : null;
+  const autoRaw = row?.auto_multiplier != null ? Number(row.auto_multiplier) : null;
+  const autoMult = autoRaw != null && isValidModelMultiplier(autoRaw) ? roundTo(autoRaw, 2) : null;
+
+  let effectiveMult = 1;
+  let source = 'default';
+  if (overrideMult != null) {
+    effectiveMult = overrideMult;
+    source = 'manual_override';
+  } else if (autoMult != null) {
+    effectiveMult = autoMult;
+    source = 'calibrated';
+  }
+
+  return {
+    pool_key: row.pool_key,
+    series_key: row.series_key,
+    model_label: row.model_label || row.series_key,
+    effective_multiplier: effectiveMult,
+    auto_multiplier: autoMult,
+    override_multiplier: overrideMult,
+    source,
+    auto_samples: Number(row?.auto_samples || 0),
+    auto_device_count: Number(row?.auto_device_count || 0),
+    auto_observed_at_ms: Number(row?.auto_observed_at_ms || 0),
+  };
 }
 
 export function resolvePoolCapacity(poolKey, capRow) {

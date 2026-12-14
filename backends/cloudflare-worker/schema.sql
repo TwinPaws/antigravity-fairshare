@@ -184,9 +184,10 @@ CREATE TABLE IF NOT EXISTS quota_cycles (
                       )),
   prev_remaining_pct  REAL,
   new_remaining_pct   REAL,
-  triggered_by_member TEXT,            -- member_id or 'viewer' for manual UI action
-  note                TEXT,
-  created_at          INTEGER NOT NULL
+  triggered_by_member   TEXT,            -- member_id or 'viewer' for manual UI action
+  note                  TEXT,
+  weights_snapshot_json TEXT,            -- JSON map { series_key: effective_multiplier } frozen on cycle close
+  created_at            INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_cycles_lookup
@@ -232,3 +233,38 @@ INSERT OR IGNORE INTO pool_capacity_state (
 ) VALUES
   ('gemini',     600,  2400, 1796832000000),
   ('claude_gpt', 24.6, 49.1, 1796832000000);
+
+-- ----------------------------------------------------------------------------
+-- 10. Per-Device Model Quota Multipliers (Raw calibrated observations)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS device_model_multipliers (
+  pool_key       TEXT NOT NULL CHECK (pool_key IN ('gemini', 'claude_gpt')),
+  series_key     TEXT NOT NULL,
+  member_id      TEXT NOT NULL REFERENCES members(member_id) ON DELETE CASCADE,
+  device_id      TEXT NOT NULL,
+  model_label    TEXT NOT NULL,
+  multiplier     REAL NOT NULL CHECK (multiplier >= 0.1 AND multiplier <= 20),
+  samples        INTEGER NOT NULL DEFAULT 0 CHECK (samples >= 0),
+  observed_at_ms INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  PRIMARY KEY (pool_key, series_key, member_id, device_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_model_multipliers_pool_obs
+  ON device_model_multipliers (pool_key, observed_at_ms DESC);
+
+-- ----------------------------------------------------------------------------
+-- 11. Group Model Quota Weights (Cross-device median + optional admin override)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS model_quota_weights (
+  pool_key            TEXT NOT NULL CHECK (pool_key IN ('gemini', 'claude_gpt')),
+  series_key          TEXT NOT NULL,
+  model_label         TEXT NOT NULL,
+  auto_multiplier     REAL CHECK (auto_multiplier IS NULL OR (auto_multiplier >= 0.1 AND auto_multiplier <= 20)),
+  auto_samples        INTEGER NOT NULL DEFAULT 0,
+  auto_device_count   INTEGER NOT NULL DEFAULT 0,
+  auto_observed_at_ms INTEGER NOT NULL DEFAULT 0,
+  override_multiplier REAL CHECK (override_multiplier IS NULL OR (override_multiplier >= 0.1 AND override_multiplier <= 20)),
+  updated_at          INTEGER NOT NULL,
+  PRIMARY KEY (pool_key, series_key)
+);

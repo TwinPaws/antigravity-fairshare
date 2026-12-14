@@ -4,19 +4,25 @@ import {
   DEFAULT_POOL_CAPACITIES,
   HOUR_MS,
   MAX_CLOCK_SKEW_MS,
+  MODEL_MULTIPLIER_WINDOW_MS,
   MODEL_POOL_KEYS,
   POOL_FAMILY_MAP,
   QUOTA_POOL_KEYS,
   QUOTA_STALE_MS,
   SCHEMA_VERSION,
+  SERIES_KEY_RE,
+  computeMedian,
   errorResponse,
   floorHourMs,
   isNonNegFinite,
   isNonNegInt,
   isValidCapacityUsd,
+  isValidModelMultiplier,
   jsonResponse,
   loadAppSettings,
   readJsonBody,
+  resolveModelSeriesKey,
+  roundTo,
 } from './utils.js';
 
 const DEVICE_ID_RE = /^[a-zA-Z0-9._-]{3,64}$/;
@@ -27,6 +33,8 @@ const VALID_ACCOUNT_MODES = new Set(['verified_account', 'assumed_single_account
 const VALID_SYNC_STATUSES = new Set(['ok', 'stale_quota', 'schema_warn', 'cli_fallback']);
 const MAX_HOURLY_ENTRIES = 744; // 31 days * 24h
 const MAX_RECENT_POINTS = 100;
+const MAX_MODEL_MULTIPLIERS = 32;
+const MIN_MULTIPLIER_SAMPLES = 5;
 const BATCH_STMT_CHUNK_LIMIT = 450;
 
 /**
@@ -52,8 +60,50 @@ function validateNullableEpochMs(val, fieldName) {
   return { ok: true, value: val };
 }
 
+function normalizeModelMultipliers(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const limit = Math.min(rawList.length, MAX_MODEL_MULTIPLIERS);
+  const bySeries = new Map();
+
+  for (let i = 0; i < limit; i += 1) {
+    const item = rawList[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    if (!isValidModelMultiplier(item.multiplier)) continue;
+    if (!isNonNegInt(item.samples) || item.samples < MIN_MULTIPLIER_SAMPLES) continue;
+
+    const rawSeriesInput =
+      typeof item.series_key === 'string' && item.series_key.trim().length > 0
+        ? item.series_key
+        : typeof item.model_label === 'string'
+          ? item.model_label
+          : '';
+    const seriesKey = resolveModelSeriesKey(rawSeriesInput);
+    if (!seriesKey || !SERIES_KEY_RE.test(seriesKey)) continue;
+
+    const modelLabel =
+      typeof item.model_label === 'string' && item.model_label.trim().length > 0
+        ? item.model_label.trim().slice(0, 64)
+        : seriesKey;
+
+    const entry = {
+      series_key: seriesKey,
+      model_label: modelLabel,
+      multiplier: roundTo(item.multiplier, 2),
+      samples: item.samples,
+    };
+
+    const existing = bySeries.get(seriesKey);
+    if (!existing || entry.samples > existing.samples) {
+      bySeries.set(seriesKey, entry);
+    }
+  }
+
+  return [...bySeries.values()].sort((a, b) => a.series_key.localeCompare(b.series_key));
+}
+
 /**
- * Gracefully normalizes optional v1.1 `quota_snapshot.pools[].rate_estimate`.
+ * Gracefully normalizes optional v1.1+ `quota_snapshot.pools[].rate_estimate`.
+ * Supports eq_full_*_usd only, model_multipliers only, or both.
  * Invalid or out-of-range fields are ignored silently so older or partial
  * collectors never fail ingest.
  */
@@ -83,8 +133,9 @@ function normalizeRateEstimate(raw) {
     typeof raw.source_weekly === 'string' && raw.source_weekly.trim().length > 0
       ? raw.source_weekly.trim().slice(0, 64)
       : null;
+  const modelMultipliers = normalizeModelMultipliers(raw.model_multipliers);
 
-  if (eq5h === null && eqWeekly === null) return null;
+  if (eq5h === null && eqWeekly === null && modelMultipliers.length === 0) return null;
   return {
     eq_full_5h_usd: eq5h,
     eq_full_weekly_usd: eqWeekly,
@@ -94,7 +145,146 @@ function normalizeRateEstimate(raw) {
     samples_weekly: samplesWeekly,
     source_5h: source5h,
     source_weekly: sourceWeekly,
+    model_multipliers: modelMultipliers,
   };
+}
+
+/**
+ * Persists per-device model multiplier observations (monotonic by observed_at_ms)
+ * and recomputes the pool's cross-device mathematical median in model_quota_weights
+ * without ever overwriting admin override_multiplier.
+ */
+async function upsertAndRecomputeModelWeights(
+  db,
+  { poolKey, memberId, deviceId, observedAtMs, nowMs, multipliers },
+) {
+  if (!Array.isArray(multipliers) || multipliers.length === 0) return;
+
+  const futureSkewLimitMs = nowMs + MAX_CLOCK_SKEW_MS;
+  const deviceStmts = multipliers.map((item) =>
+    db
+      .prepare(
+        `INSERT INTO device_model_multipliers (
+           pool_key, series_key, member_id, device_id, model_label,
+           multiplier, samples, observed_at_ms, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(pool_key, series_key, member_id, device_id) DO UPDATE SET
+           model_label = excluded.model_label,
+           multiplier = excluded.multiplier,
+           samples = excluded.samples,
+           observed_at_ms = excluded.observed_at_ms,
+           updated_at = excluded.updated_at
+         WHERE excluded.observed_at_ms >= device_model_multipliers.observed_at_ms
+            OR device_model_multipliers.observed_at_ms > ?`,
+      )
+      .bind(
+        poolKey,
+        item.series_key,
+        memberId,
+        deviceId,
+        item.model_label,
+        item.multiplier,
+        item.samples,
+        observedAtMs,
+        nowMs,
+        futureSkewLimitMs,
+      ),
+  );
+
+  try {
+    await db.batch(deviceStmts);
+
+    const allDeviceRowsRes = await db
+      .prepare(
+        `SELECT series_key, model_label, multiplier, samples, observed_at_ms
+         FROM device_model_multipliers
+         WHERE pool_key = ?`,
+      )
+      .bind(poolKey)
+      .all();
+
+    const bySeries = new Map();
+    for (const row of allDeviceRowsRes?.results || []) {
+      const sk = row.series_key;
+      if (!sk) continue;
+      if (!bySeries.has(sk)) bySeries.set(sk, []);
+      bySeries.get(sk).push(row);
+    }
+
+    const recentCutoffMs = nowMs - MODEL_MULTIPLIER_WINDOW_MS;
+    const weightStmts = [];
+
+    for (const [seriesKey, rows] of bySeries.entries()) {
+      const validRows = rows.filter((r) => isValidModelMultiplier(Number(r.multiplier)));
+      if (validRows.length === 0) continue;
+
+      const recentRows = validRows.filter(
+        (r) => Number(r.observed_at_ms) >= recentCutoffMs && Number(r.observed_at_ms) <= futureSkewLimitMs,
+      );
+      const chosenRows = recentRows.length > 0 ? recentRows : validRows;
+
+      const medianRaw = computeMedian(chosenRows.map((r) => Number(r.multiplier)));
+      if (medianRaw === null) continue;
+
+      const autoMultiplier = roundTo(medianRaw, 2);
+      let autoSamples = 0;
+      let autoObservedAtMs = 0;
+      let bestLabelRow = chosenRows[0];
+
+      for (const r of chosenRows) {
+        const obs = Number(r.observed_at_ms) || 0;
+        const smp = Number(r.samples) || 0;
+        autoSamples += smp;
+        if (obs > autoObservedAtMs) autoObservedAtMs = obs;
+        const bestObs = Number(bestLabelRow.observed_at_ms) || 0;
+        const bestSmp = Number(bestLabelRow.samples) || 0;
+        if (obs > bestObs || (obs === bestObs && smp > bestSmp)) {
+          bestLabelRow = r;
+        }
+      }
+
+      const modelLabel =
+        typeof bestLabelRow.model_label === 'string' && bestLabelRow.model_label.trim().length > 0
+          ? bestLabelRow.model_label.trim().slice(0, 64)
+          : seriesKey;
+
+      weightStmts.push(
+        db
+          .prepare(
+            `INSERT INTO model_quota_weights (
+               pool_key, series_key, model_label,
+               auto_multiplier, auto_samples, auto_device_count, auto_observed_at_ms,
+               override_multiplier, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+             ON CONFLICT(pool_key, series_key) DO UPDATE SET
+               model_label = excluded.model_label,
+               auto_multiplier = excluded.auto_multiplier,
+               auto_samples = excluded.auto_samples,
+               auto_device_count = excluded.auto_device_count,
+               auto_observed_at_ms = excluded.auto_observed_at_ms,
+               updated_at = excluded.updated_at`,
+          )
+          .bind(
+            poolKey,
+            seriesKey,
+            modelLabel,
+            autoMultiplier,
+            autoSamples,
+            chosenRows.length,
+            autoObservedAtMs,
+            nowMs,
+          ),
+      );
+    }
+
+    if (weightStmts.length > 0) {
+      await db.batch(weightStmts);
+    }
+  } catch (err) {
+    // Gracefully skip if running against a pre-003 D1 schema prior to migration
+    if (/no such table/i.test(String(err?.message || err))) return;
+    throw err;
+  }
 }
 
 export function validateIngestPayload(body, nowMs = Date.now()) {
@@ -841,6 +1031,22 @@ export async function handleIngest(request, env, ctx = null, nowMs = Date.now())
         if (shouldUpdateMember || shouldUpdateShared) {
           poolsUpdated.push(pool.pool_key);
         }
+      }
+
+      // Persist per-device model multipliers and recompute cross-device median weights
+      if (
+        !quotaSnapshot.is_stale &&
+        pool.rate_estimate &&
+        pool.rate_estimate.model_multipliers.length > 0
+      ) {
+        await upsertAndRecomputeModelWeights(env.DB, {
+          poolKey: pool.pool_key,
+          memberId,
+          deviceId,
+          observedAtMs: quotaSnapshot.observed_at_ms,
+          nowMs,
+          multipliers: pool.rate_estimate.model_multipliers,
+        });
       }
 
       const incomingCycleObj = {

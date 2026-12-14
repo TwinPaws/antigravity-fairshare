@@ -1,21 +1,28 @@
 import { bytesToBase64Url, sha256Hex } from './auth.js';
 import {
+  DAY_MS,
   DEFAULT_POOL_CAPACITIES,
   DEFAULT_QUOTA_SHARES,
   MAX_CAPACITY_USD,
+  MAX_MODEL_MULTIPLIER,
   MAX_QUOTA_SHARES,
   MIN_CAPACITY_USD,
+  MIN_MODEL_MULTIPLIER,
   MIN_QUOTA_SHARES,
   QUOTA_POOL_KEYS,
+  SERIES_KEY_RE,
   errorResponse,
   formatUtc8Iso,
   isValidCapacityUsd,
+  isValidModelMultiplier,
   isValidQuotaShares,
   jsonResponse,
   loadAppSettings,
   normalizeReleaseUrl,
   normalizeSemver,
   readJsonBody,
+  resolveModelSeriesKey,
+  resolveModelWeightRow,
   resolvePoolCapacity,
   roundTo,
 } from './utils.js';
@@ -130,13 +137,73 @@ async function loadAdminPoolCapacities(db) {
   return QUOTA_POOL_KEYS.map((poolKey) => resolvePoolCapacity(poolKey, byPool.get(poolKey)));
 }
 
+async function loadAdminModelWeights(db, nowMs = Date.now()) {
+  const cutoff30dMs = nowMs - 30 * DAY_MS;
+  const [weightsRes, recentModelsRes] = await Promise.all([
+    db
+      .prepare(
+        `SELECT pool_key, series_key, model_label,
+                auto_multiplier, auto_samples, auto_device_count, auto_observed_at_ms,
+                override_multiplier
+         FROM model_quota_weights
+         ORDER BY pool_key ASC, series_key ASC`,
+      )
+      .all()
+      .catch(() => ({ results: [] })),
+    db
+      .prepare(
+        `SELECT DISTINCT pool_key, model_id
+         FROM device_hourly_models
+         WHERE pool_key IN ('gemini', 'claude_gpt')
+           AND bucket_start_ms >= ?`,
+      )
+      .bind(cutoff30dMs)
+      .all()
+      .catch(() => ({ results: [] })),
+  ]);
+
+  const merged = new Map();
+  for (const row of weightsRes?.results || []) {
+    if (!QUOTA_POOL_KEYS.includes(row.pool_key) || !row.series_key) continue;
+    const resolved = resolveModelWeightRow(row);
+    merged.set(`${resolved.pool_key}\u0000${resolved.series_key}`, resolved);
+  }
+
+  for (const row of recentModelsRes?.results || []) {
+    if (!QUOTA_POOL_KEYS.includes(row.pool_key)) continue;
+    const seriesKey = resolveModelSeriesKey(row.model_id);
+    if (!seriesKey || !SERIES_KEY_RE.test(seriesKey)) continue;
+    const compositeKey = `${row.pool_key}\u0000${seriesKey}`;
+    if (!merged.has(compositeKey)) {
+      merged.set(compositeKey, {
+        pool_key: row.pool_key,
+        series_key: seriesKey,
+        model_label: seriesKey,
+        effective_multiplier: 1,
+        auto_multiplier: null,
+        override_multiplier: null,
+        source: 'default',
+        auto_samples: 0,
+        auto_device_count: 0,
+        auto_observed_at_ms: 0,
+      });
+    }
+  }
+
+  return [...merged.values()].sort((a, b) => {
+    if (a.pool_key !== b.pool_key) return a.pool_key.localeCompare(b.pool_key);
+    return a.series_key.localeCompare(b.series_key);
+  });
+}
+
 /**
  * GET /api/v1/admin/overview (Admin only)
  */
-export async function handleAdminOverview(_request, env) {
-  const [memberData, poolCapacities, settings] = await Promise.all([
+export async function handleAdminOverview(_request, env, nowMs = Date.now()) {
+  const [memberData, poolCapacities, modelWeights, settings] = await Promise.all([
     loadAdminMembers(env.DB),
     loadAdminPoolCapacities(env.DB),
+    loadAdminModelWeights(env.DB, nowMs),
     loadAppSettings(env),
   ]);
 
@@ -145,6 +212,7 @@ export async function handleAdminOverview(_request, env) {
     total_shares: memberData.total_shares,
     members: memberData.members,
     pool_capacities: poolCapacities,
+    model_weights: modelWeights,
     settings: {
       tracking_start_ms: settings.tracking_start_ms,
       pool_mode: settings.pool_mode,
@@ -577,6 +645,128 @@ export async function handleAdminUpdatePoolCapacities(request, env, nowMs = Date
     ok: true,
     pool_capacity: updatedPool,
     pool_capacities: poolCapacities,
+  });
+}
+
+/**
+ * PUT /api/v1/admin/model-weights (Admin only)
+ * Body: { items: [{ pool_key, series_key, model_label?, override_multiplier: number | null }] }
+ */
+export async function handleAdminUpdateModelWeights(request, env, nowMs = Date.now()) {
+  const parsed = await readJsonBody(request, 64 * 1024);
+  if (!parsed.ok) return parsed.response;
+  const items = parsed.data.items;
+
+  if (!Array.isArray(items) || items.length === 0 || items.length > 100) {
+    return errorResponse(400, 'INVALID_PAYLOAD', 'items must be a non-empty array (1-100 entries)');
+  }
+
+  const seenKeys = new Set();
+  const normalized = [];
+
+  for (let i = 0; i < items.length; i += 1) {
+    const it = items[i];
+    if (!it || typeof it !== 'object' || Array.isArray(it)) {
+      return errorResponse(400, 'INVALID_PAYLOAD', `items[${i}] must be an object`);
+    }
+    if (!QUOTA_POOL_KEYS.includes(it.pool_key)) {
+      return errorResponse(
+        400,
+        'INVALID_PAYLOAD',
+        `items[${i}].pool_key must be 'gemini' or 'claude_gpt'`,
+      );
+    }
+    if (typeof it.series_key !== 'string' || !it.series_key.trim()) {
+      return errorResponse(400, 'INVALID_PAYLOAD', `items[${i}].series_key must be a non-empty string`);
+    }
+    const seriesKey = resolveModelSeriesKey(it.series_key);
+    if (!seriesKey || !SERIES_KEY_RE.test(seriesKey)) {
+      return errorResponse(
+        400,
+        'INVALID_PAYLOAD',
+        `items[${i}].series_key is not a valid model series key`,
+      );
+    }
+
+    const compositeKey = `${it.pool_key}\u0000${seriesKey}`;
+    if (seenKeys.has(compositeKey)) {
+      return errorResponse(
+        400,
+        'INVALID_PAYLOAD',
+        `Duplicate model weight entry '${it.pool_key}/${seriesKey}' in items`,
+      );
+    }
+    seenKeys.add(compositeKey);
+
+    let modelLabel = '';
+    if (it.model_label !== undefined && it.model_label !== null) {
+      if (typeof it.model_label !== 'string' || it.model_label.trim().length > 64) {
+        return errorResponse(
+          400,
+          'INVALID_PAYLOAD',
+          `items[${i}].model_label must be a string (<= 64 chars) or null`,
+        );
+      }
+      modelLabel = it.model_label.trim();
+    }
+
+    if (!Object.prototype.hasOwnProperty.call(it, 'override_multiplier')) {
+      return errorResponse(
+        400,
+        'INVALID_PAYLOAD',
+        `items[${i}].override_multiplier must be provided (number in [${MIN_MODEL_MULTIPLIER}, ${MAX_MODEL_MULTIPLIER}] or null)`,
+      );
+    }
+
+    let overrideMultiplier = null;
+    if (it.override_multiplier !== null) {
+      if (!isValidModelMultiplier(it.override_multiplier)) {
+        return errorResponse(
+          400,
+          'INVALID_PAYLOAD',
+          `items[${i}].override_multiplier must be null or a finite number in [${MIN_MODEL_MULTIPLIER}, ${MAX_MODEL_MULTIPLIER}]`,
+        );
+      }
+      overrideMultiplier = roundTo(it.override_multiplier, 2);
+    }
+
+    normalized.push({
+      pool_key: it.pool_key,
+      series_key: seriesKey,
+      model_label: modelLabel,
+      override_multiplier: overrideMultiplier,
+    });
+  }
+
+  const stmts = normalized.map((item) =>
+    env.DB
+      .prepare(
+        `INSERT INTO model_quota_weights (
+           pool_key, series_key, model_label,
+           auto_multiplier, auto_samples, auto_device_count, auto_observed_at_ms,
+           override_multiplier, updated_at
+         ) VALUES (?, ?, ?, NULL, 0, 0, 0, ?, ?)
+         ON CONFLICT(pool_key, series_key) DO UPDATE SET
+           model_label = COALESCE(NULLIF(?, ''), model_quota_weights.model_label),
+           override_multiplier = excluded.override_multiplier,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(
+        item.pool_key,
+        item.series_key,
+        item.model_label || item.series_key,
+        item.override_multiplier,
+        nowMs,
+        item.model_label,
+      ),
+  );
+
+  await env.DB.batch(stmts);
+  const modelWeights = await loadAdminModelWeights(env.DB, nowMs);
+
+  return jsonResponse({
+    ok: true,
+    model_weights: modelWeights,
   });
 }
 

@@ -10,8 +10,11 @@ import {
   floorHourMs,
   formatUtc8Date,
   formatUtc8Hour,
+  isValidModelMultiplier,
   jsonResponse,
   loadAppSettings,
+  resolveModelSeriesKey,
+  resolveModelWeightRow,
   resolvePoolCapacity,
   roundTo,
   roundUsd,
@@ -234,6 +237,7 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
     cyclesRes,
     memberCyclesRes,
     capacityRes,
+    weightsRes,
   ] = await Promise.all([
     env.DB.prepare(
       `SELECT member_id, display_name, avatar_color, quota_shares, active
@@ -275,6 +279,15 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
     env.DB.prepare(`SELECT * FROM pool_capacity_state`)
       .all()
       .catch(() => ({ results: [] })),
+    env.DB.prepare(
+      `SELECT pool_key, series_key, model_label,
+              auto_multiplier, auto_samples, auto_device_count, auto_observed_at_ms,
+              override_multiplier
+       FROM model_quota_weights
+       ORDER BY pool_key ASC, series_key ASC`,
+    )
+      .all()
+      .catch(() => ({ results: [] })),
   ]);
 
   const allMembersList = membersRes?.results || [];
@@ -291,6 +304,57 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
   for (const row of capacityRes?.results || []) {
     capacityByPool.set(row.pool_key, row);
   }
+
+  const currentWeightsByPool = new Map([
+    ['gemini', new Map()],
+    ['claude_gpt', new Map()],
+  ]);
+  for (const row of weightsRes?.results || []) {
+    if (!currentWeightsByPool.has(row.pool_key)) continue;
+    const resolved = resolveModelWeightRow(row);
+    currentWeightsByPool.get(row.pool_key).set(resolved.series_key, resolved);
+  }
+
+  const isClosedSelectedCycle = Boolean(selectedCycle && selectedCycle.cycle_end_ms != null);
+  let closedCycleWeightsMap = null;
+  if (
+    isClosedSelectedCycle &&
+    typeof selectedCycle.weights_snapshot_json === 'string' &&
+    selectedCycle.weights_snapshot_json.trim() !== ''
+  ) {
+    try {
+      const parsed = JSON.parse(selectedCycle.weights_snapshot_json);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        closedCycleWeightsMap = new Map();
+        for (const [k, v] of Object.entries(parsed)) {
+          const sk = resolveModelSeriesKey(k);
+          const num = Number(v);
+          if (sk && isValidModelMultiplier(num)) {
+            closedCycleWeightsMap.set(sk, roundTo(num, 2));
+          }
+        }
+      }
+    } catch {
+      closedCycleWeightsMap = null;
+    }
+  }
+
+  const resolveEffectiveMultiplier = (poolKey, modelId) => {
+    const seriesKey = resolveModelSeriesKey(modelId);
+    if (poolKey !== 'gemini' && poolKey !== 'claude_gpt') {
+      return { seriesKey, multiplier: 1 };
+    }
+    if (
+      isClosedSelectedCycle &&
+      closedCycleWeightsMap !== null &&
+      selectedCycle.pool_key === poolKey
+    ) {
+      const snapMult = seriesKey ? closedCycleWeightsMap.get(seriesKey) : undefined;
+      return { seriesKey, multiplier: snapMult !== undefined ? snapMult : 1 };
+    }
+    const weightRow = seriesKey ? currentWeightsByPool.get(poolKey)?.get(seriesKey) : null;
+    return { seriesKey, multiplier: weightRow ? weightRow.effective_multiplier : 1 };
+  };
 
   const sharedQuotaByPool = new Map();
   for (const row of sharedQuotaRes?.results || []) {
@@ -440,8 +504,12 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
   } else if (rangeParam === '5h') {
     const resolve5hStart = (poolKey) => {
       const sq = sharedQuotaByPool.get(poolKey);
-      if (sq?.reset_5h_ms && sq.reset_5h_ms > nowMs) {
-        return floorHourMs(sq.reset_5h_ms - 5 * HOUR_MS);
+      if (
+        sq?.reset_5h_ms != null &&
+        sq.reset_5h_ms > nowMs &&
+        sq.reset_5h_ms <= nowMs + 5 * HOUR_MS + 15 * 60_000
+      ) {
+        return Math.min(nowMs, floorHourMs(sq.reset_5h_ms - 5 * HOUR_MS));
       }
       return floorHourMs(nowMs - 5 * HOUR_MS);
     };
@@ -582,6 +650,7 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
     output_tokens: 0,
     thinking_tokens: 0,
     cost_usd: 0,
+    quota_cost_usd: 0,
     saved_cost_usd: 0,
     calls: 0,
     unpriced_calls: 0,
@@ -605,9 +674,9 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
       cost_usd: 0,
       saved_cost_usd: 0,
       by_pool: {
-        gemini: { calls: 0, total_tokens: 0, cost_usd: 0 },
-        claude_gpt: { calls: 0, total_tokens: 0, cost_usd: 0 },
-        other: { calls: 0, total_tokens: 0, cost_usd: 0 },
+        gemini: { calls: 0, total_tokens: 0, cost_usd: 0, quota_cost_usd: 0 },
+        claude_gpt: { calls: 0, total_tokens: 0, cost_usd: 0, quota_cost_usd: 0 },
+        other: { calls: 0, total_tokens: 0, cost_usd: 0, quota_cost_usd: 0 },
       },
     });
   }
@@ -669,6 +738,11 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
     const costUsd = Number(row.cost_usd) || 0;
     const savedCostUsd = Number(row.saved_cost_usd) || 0;
     const unpricedCalls = Number(row.unpriced_calls) || 0;
+    const { seriesKey, multiplier: quotaMultiplier } = resolveEffectiveMultiplier(
+      row.pool_key,
+      row.model_id,
+    );
+    const quotaCostUsd = costUsd * quotaMultiplier;
 
     // KPIs
     totals.calls += calls;
@@ -678,6 +752,7 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
     totals.thinking_tokens += thinkingTokens;
     totals.total_tokens += totalTokens;
     totals.cost_usd += costUsd;
+    totals.quota_cost_usd += quotaCostUsd;
     totals.saved_cost_usd += savedCostUsd;
     totals.unpriced_calls += unpricedCalls;
 
@@ -702,9 +777,9 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
         cost_usd: 0,
         saved_cost_usd: 0,
         by_pool: {
-          gemini: { calls: 0, total_tokens: 0, cost_usd: 0 },
-          claude_gpt: { calls: 0, total_tokens: 0, cost_usd: 0 },
-          other: { calls: 0, total_tokens: 0, cost_usd: 0 },
+          gemini: { calls: 0, total_tokens: 0, cost_usd: 0, quota_cost_usd: 0 },
+          claude_gpt: { calls: 0, total_tokens: 0, cost_usd: 0, quota_cost_usd: 0 },
+          other: { calls: 0, total_tokens: 0, cost_usd: 0, quota_cost_usd: 0 },
         },
       };
       memberStatsMap.set(row.member_id, ms);
@@ -721,6 +796,7 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
     poolBucket.calls += calls;
     poolBucket.total_tokens += totalTokens;
     poolBucket.cost_usd += costUsd;
+    poolBucket.quota_cost_usd += quotaCostUsd;
 
     // Trend aggregation
     const bucketKey = granularity === 'hour' ? row.bucket_hour : row.report_date;
@@ -747,6 +823,8 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
       mod = {
         model_id: row.model_id,
         model_short: row.model_short,
+        series_key: seriesKey,
+        quota_multiplier: quotaMultiplier,
         pool_key: row.pool_key,
         calls: 0,
         input_tokens: 0,
@@ -755,6 +833,7 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
         thinking_tokens: 0,
         total_tokens: 0,
         cost_usd: 0,
+        quota_cost_usd: 0,
         per_member: new Map(),
       };
       modelStatsMap.set(row.model_id, mod);
@@ -766,6 +845,7 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
     mod.thinking_tokens += thinkingTokens;
     mod.total_tokens += totalTokens;
     mod.cost_usd += costUsd;
+    mod.quota_cost_usd += quotaCostUsd;
     let pm = mod.per_member.get(row.member_id);
     if (!pm) {
       pm = { cost_usd: 0, total_tokens: 0, calls: 0 };
@@ -903,6 +983,8 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
     return {
       model_id: mod.model_id,
       model_short: mod.model_short,
+      series_key: mod.series_key,
+      quota_multiplier: mod.quota_multiplier,
       pool_key: mod.pool_key,
       calls: mod.calls,
       input_tokens: mod.input_tokens,
@@ -911,6 +993,7 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
       thinking_tokens: mod.thinking_tokens,
       total_tokens: mod.total_tokens,
       cost_usd: roundUsd(mod.cost_usd),
+      quota_cost_usd: roundUsd(mod.quota_cost_usd),
       cost_share_pct: calcSharePct(mod.cost_usd, totals.cost_usd),
       top_member_id: topMemberId,
       top_member_name: topMemberName,
@@ -935,10 +1018,10 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
     is_active: c.cycle_end_ms == null,
   }));
 
-  // Build quota_allocation (v1.1 per-pool personal quota allocation engine)
+  // Build quota_allocation (v1.1+ per-pool personal quota allocation engine with model multipliers)
   const allocationWindow = effectiveRange === '5h' ? '5h' : 'weekly';
   const allocationPoolKeys = effectivePool === 'all' ? QUOTA_POOL_KEYS : [effectivePool];
-  const isClosedSelectedCycle = Boolean(selectedCycle && selectedCycle.cycle_end_ms != null);
+  const isPartialRange = effectiveRange !== 'cycle' && effectiveRange !== '5h';
   const allocationPools = allocationPoolKeys.map((poolKey) => {
     const cap = resolvePoolCapacity(poolKey, capacityByPool.get(poolKey));
     const eqFullUsd =
@@ -946,8 +1029,12 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
     const capacitySource = allocationWindow === '5h' ? cap.source_5h : cap.source_weekly;
     const autoSamples = allocationWindow === '5h' ? cap.auto_samples_5h : cap.auto_samples_weekly;
     const sharedRow = sharedQuotaByPool.get(poolKey) || null;
+    const isExpired5h =
+      allocationWindow === '5h' &&
+      sharedRow?.reset_5h_ms != null &&
+      Number(sharedRow.reset_5h_ms) <= nowMs;
     const rawOfficialRem =
-      !isClosedSelectedCycle && sharedRow
+      !isClosedSelectedCycle && !isPartialRange && !isExpired5h && sharedRow
         ? allocationWindow === '5h'
           ? sharedRow.remaining_5h_pct
           : sharedRow.remaining_weekly_pct
@@ -961,23 +1048,31 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
         ? roundTo(Math.max(0, Math.min(100, 100 - officialRemainingPct)), 2)
         : null;
 
-    let poolTotalCostUsd = 0;
+    let poolTotalQuotaCostUsd = 0;
+    let poolTotalRawApiCostUsd = 0;
     const poolMembers = [];
     for (const ms of memberStatsMap.values()) {
-      const poolStats = ms.by_pool[poolKey] || { calls: 0, total_tokens: 0, cost_usd: 0 };
-      const rawUsedCostUsd = Number(poolStats.cost_usd) || 0;
+      const poolStats = ms.by_pool[poolKey] || {
+        calls: 0,
+        total_tokens: 0,
+        cost_usd: 0,
+        quota_cost_usd: 0,
+      };
+      const rawUsedApiCostUsd = Number(poolStats.cost_usd) || 0;
+      const rawUsedQuotaCostUsd = Number(poolStats.quota_cost_usd) || 0;
       const rawCalls = Number(poolStats.calls) || 0;
-      if (!ms.active && rawUsedCostUsd <= 0 && rawCalls <= 0) continue;
+      if (!ms.active && rawUsedApiCostUsd <= 0 && rawUsedQuotaCostUsd <= 0 && rawCalls <= 0) continue;
 
-      poolTotalCostUsd += rawUsedCostUsd;
+      poolTotalQuotaCostUsd += rawUsedQuotaCostUsd;
+      poolTotalRawApiCostUsd += rawUsedApiCostUsd;
       const rawAllowancePoolPct =
         ms.active && totalActiveShares > 0 ? (ms.quota_shares / totalActiveShares) * 100 : 0;
       const rawAllowanceUsd = eqFullUsd * (rawAllowancePoolPct / 100);
-      const rawUsedPoolPct = eqFullUsd > 0 ? (rawUsedCostUsd / eqFullUsd) * 100 : 0;
+      const rawUsedPoolPct = eqFullUsd > 0 ? (rawUsedQuotaCostUsd / eqFullUsd) * 100 : 0;
       const rawUsedOfAllowancePct =
         rawAllowancePoolPct > 0 ? (rawUsedPoolPct / rawAllowancePoolPct) * 100 : 0;
       const rawRemainingPoolPct = Math.max(0, rawAllowancePoolPct - rawUsedPoolPct);
-      const rawRemainingUsd = Math.max(0, rawAllowanceUsd - rawUsedCostUsd);
+      const rawRemainingUsd = Math.max(0, rawAllowanceUsd - rawUsedQuotaCostUsd);
       const rawOverQuotaPoolPct = Math.max(0, rawUsedPoolPct - rawAllowancePoolPct);
 
       let status = 'ok';
@@ -995,7 +1090,9 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
         quota_shares: ms.quota_shares,
         allowance_pool_pct: roundTo(rawAllowancePoolPct, 2),
         allowance_usd: roundUsd(rawAllowanceUsd),
-        used_cost_usd: roundUsd(rawUsedCostUsd),
+        used_cost_usd: roundUsd(rawUsedQuotaCostUsd),
+        used_quota_usd: roundUsd(rawUsedQuotaCostUsd),
+        raw_api_cost_usd: roundUsd(rawUsedApiCostUsd),
         used_pool_pct: roundTo(rawUsedPoolPct, 2),
         used_of_allowance_pct: roundTo(rawUsedOfAllowancePct, 2),
         remaining_pool_pct: roundTo(rawRemainingPoolPct, 2),
@@ -1013,11 +1110,38 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
     });
 
     const attributedUsedPct = roundTo(
-      eqFullUsd > 0 ? (poolTotalCostUsd / eqFullUsd) * 100 : 0,
+      eqFullUsd > 0 ? (poolTotalQuotaCostUsd / eqFullUsd) * 100 : 0,
       2,
     );
     const unattributedUsedPct =
       officialUsedPct != null ? Math.max(0, +(officialUsedPct - attributedUsedPct).toFixed(2)) : null;
+
+    let poolModelWeights;
+    if (
+      isClosedSelectedCycle &&
+      closedCycleWeightsMap !== null &&
+      selectedCycle.pool_key === poolKey
+    ) {
+      const livePoolMap = currentWeightsByPool.get(poolKey);
+      poolModelWeights = [...closedCycleWeightsMap.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([sk, mult]) => ({
+          pool_key: poolKey,
+          series_key: sk,
+          model_label: livePoolMap?.get(sk)?.model_label || sk,
+          effective_multiplier: mult,
+          auto_multiplier: mult,
+          override_multiplier: null,
+          source: Math.abs(mult - 1) >= 0.01 ? 'calibrated' : 'default',
+          auto_samples: 0,
+          auto_device_count: 0,
+          auto_observed_at_ms: 0,
+        }));
+    } else {
+      poolModelWeights = [...(currentWeightsByPool.get(poolKey)?.values() || [])].sort((a, b) =>
+        a.series_key.localeCompare(b.series_key),
+      );
+    }
 
     return {
       pool_key: poolKey,
@@ -1028,11 +1152,15 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
       capacity_source: capacitySource,
       auto_samples: autoSamples,
       auto_observed_at_ms: cap.auto_observed_at_ms,
+      is_partial_range: isPartialRange,
       official_used_pct: officialUsedPct,
       official_remaining_pct: officialRemainingPct,
       attributed_used_pct: attributedUsedPct,
       unattributed_used_pct: unattributedUsedPct,
-      total_cost_usd: roundUsd(poolTotalCostUsd),
+      total_cost_usd: roundUsd(poolTotalQuotaCostUsd),
+      total_quota_usd: roundUsd(poolTotalQuotaCostUsd),
+      total_raw_api_cost_usd: roundUsd(poolTotalRawApiCostUsd),
+      model_weights: poolModelWeights,
       members: poolMembers,
     };
   });
@@ -1081,6 +1209,7 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
       thinking_tokens: totals.thinking_tokens,
       cache_hit_pct: calcCacheHitPct(totals.input_tokens, totals.cache_read_tokens),
       cost_usd: roundUsd(totals.cost_usd),
+      quota_cost_usd: roundUsd(totals.quota_cost_usd),
       saved_cost_usd: roundUsd(totals.saved_cost_usd),
       calls: totals.calls,
       unpriced_calls: totals.unpriced_calls,

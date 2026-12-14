@@ -3,6 +3,7 @@ import {
   handleAdminOverview,
   handleAdminPatchMember,
   handleAdminRotateToken,
+  handleAdminUpdateModelWeights,
   handleAdminUpdatePoolCapacities,
   handleAdminUpdateSettings,
   handleAdminUpdateShares,
@@ -145,7 +146,7 @@ export async function handleRequest(request, env, ctx = null, options = {}) {
         }
         const admin = await requireAdmin(request, env, nowMs);
         if (!admin.ok) return admin.response;
-        return await handleAdminOverview(request, env);
+        return await handleAdminOverview(request, env, nowMs);
       }
 
       if (path === '/api/v1/admin/members/shares') {
@@ -197,6 +198,19 @@ export async function handleRequest(request, env, ctx = null, options = {}) {
         const admin = await requireAdmin(request, env, nowMs);
         if (!admin.ok) return admin.response;
         return await handleAdminUpdatePoolCapacities(request, env, nowMs);
+      }
+
+      if (path === '/api/v1/admin/model-weights') {
+        if (method !== 'PUT') {
+          return errorResponse(
+            405,
+            'METHOD_NOT_ALLOWED',
+            'Only PUT is allowed for /api/v1/admin/model-weights',
+          );
+        }
+        const admin = await requireAdmin(request, env, nowMs);
+        if (!admin.ok) return admin.response;
+        return await handleAdminUpdateModelWeights(request, env, nowMs);
       }
 
       if (path === '/api/v1/admin/settings') {
