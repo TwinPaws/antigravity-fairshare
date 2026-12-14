@@ -52,6 +52,7 @@ async function handleHealth(env, nowMs) {
     version: SERVICE_VERSION,
     latest_collector_version: settings.latest_collector_version,
     release_download_url: settings.release_download_url,
+    release_sha256: settings.release_sha256,
     timezone: settings.timezone,
     pool_mode: settings.pool_mode,
     tracking_start_ms: settings.tracking_start_ms,

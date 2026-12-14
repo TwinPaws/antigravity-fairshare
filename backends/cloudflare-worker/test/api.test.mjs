@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import { sha256Hex, signLegacyV1SessionValue } from '../src/auth.js';
 import { handleRequest } from '../src/index.js';
+import { normalizeReleaseSha256 } from '../src/utils.js';
 import {
   buildCreateMemberSql,
   buildMemberConfig,
@@ -143,9 +144,10 @@ describe('Health, Routing & Static Assets', () => {
         ok: true,
         service: 'agy-family-quota-monitor',
         schema_version: 1,
-        version: '1.3.1',
-        latest_collector_version: '1.3.1',
+        version: '1.4.0',
+        latest_collector_version: '1.4.0',
         release_download_url: '',
+        release_sha256: null,
         timezone: 'Asia/Shanghai',
         pool_mode: 'shared',
         tracking_start_ms: 1796832000000,
@@ -2216,6 +2218,160 @@ describe('v1.1 Admin Management API (/api/v1/admin/*)', () => {
       const healthFloor = await callApi(env, '/api/v1/health', { nowMs });
       assert.equal(healthFloor.res.status, 200);
       assert.equal(healthFloor.json.latest_collector_version, healthFloor.json.version);
+    } finally {
+      env.DB.close();
+    }
+  });
+});
+
+describe('v1.4.0 release_sha256 Validation, Persistence & API Exposure', () => {
+  it('normalizeReleaseSha256 validates and normalizes all valid and invalid inputs', () => {
+    const validLower = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const validUpper = validLower.toUpperCase();
+
+    assert.deepEqual(normalizeReleaseSha256(null), { ok: true, value: null });
+    assert.deepEqual(normalizeReleaseSha256(''), { ok: true, value: null });
+    assert.deepEqual(normalizeReleaseSha256('   \t\n  '), { ok: true, value: null });
+    assert.deepEqual(normalizeReleaseSha256(validLower), { ok: true, value: validLower });
+    assert.deepEqual(normalizeReleaseSha256(`  ${validUpper}  `), { ok: true, value: validLower });
+    assert.deepEqual(normalizeReleaseSha256(`sha256:${validUpper}`), { ok: true, value: validLower });
+    assert.deepEqual(normalizeReleaseSha256(`  SHA256:  ${validUpper}  `), { ok: true, value: validLower });
+
+    const invalidInputs = [
+      'abc123',
+      `${validLower}0`,
+      validLower.slice(0, 63),
+      `${'g'.repeat(64)}`,
+      'sha256:',
+      'sha256:   ',
+      `sha256:sha256:${validLower}`,
+      `md5:${validLower}`,
+      123456,
+      true,
+      {},
+      [validLower],
+      undefined,
+    ];
+    for (const bad of invalidInputs) {
+      assert.deepEqual(normalizeReleaseSha256(bad), { ok: false }, `expected invalid for ${JSON.stringify(bad)}`);
+    }
+  });
+
+  it('persists normalized release_sha256 across health, dashboard/summary, and admin/overview, enforces auth/validation, and clears via null or empty string', async () => {
+    const env = createTestEnv();
+    try {
+      const nowMs = T0_MS + 10 * HOUR_MS;
+      const adminAuth = { Authorization: `Bearer ${env.FAMILY_ADMIN_TOKEN}` };
+      const viewerAuth = { Authorization: `Bearer ${env.FAMILY_VIEWER_TOKEN}` };
+      const hexLower = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      const hexWithPrefixUpper = `  SHA256: ${hexLower.toUpperCase()}  `;
+
+      // Default state is null across all 3 read endpoints
+      const initHealth = await callApi(env, '/api/v1/health', { nowMs });
+      assert.equal(initHealth.res.status, 200);
+      assert.equal(initHealth.json.version, '1.4.0');
+      assert.equal(initHealth.json.latest_collector_version, '1.4.0');
+      assert.equal(initHealth.json.release_sha256, null);
+
+      const initSummary = await callApi(env, '/api/v1/dashboard/summary', { headers: viewerAuth, nowMs });
+      assert.equal(initSummary.res.status, 200);
+      assert.equal(initSummary.json.meta.release_sha256, null);
+
+      const initOverview = await callApi(env, '/api/v1/admin/overview', { headers: adminAuth, nowMs });
+      assert.equal(initOverview.res.status, 200);
+      assert.equal(initOverview.json.settings.release_sha256, null);
+
+      // Viewer role forbidden (403)
+      const viewerPut = await callApi(env, '/api/v1/admin/settings', {
+        method: 'PUT',
+        headers: viewerAuth,
+        nowMs,
+        body: { release_sha256: hexLower },
+      });
+      assert.equal(viewerPut.res.status, 403);
+      assert.equal(viewerPut.json.error.code, 'FORBIDDEN');
+
+      // Invalid payloads rejected with 400 INVALID_PAYLOAD
+      const invalidPayloads = [
+        'deadbeef',
+        `${hexLower}ff`,
+        'z'.repeat(64),
+        'sha256:',
+        12345,
+        { sha256: hexLower },
+        [hexLower],
+      ];
+      for (const badVal of invalidPayloads) {
+        const badRes = await callApi(env, '/api/v1/admin/settings', {
+          method: 'PUT',
+          headers: adminAuth,
+          nowMs,
+          body: { release_sha256: badVal },
+        });
+        assert.equal(badRes.res.status, 400);
+        assert.equal(badRes.json.error.code, 'INVALID_PAYLOAD');
+      }
+
+      // Admin writes uppercase + sha256: prefixed 64-hex -> normalized to lowercase 64-hex
+      const putValid = await callApi(env, '/api/v1/admin/settings', {
+        method: 'PUT',
+        headers: adminAuth,
+        nowMs,
+        body: { release_sha256: hexWithPrefixUpper },
+      });
+      assert.equal(putValid.res.status, 200);
+      assert.equal(putValid.json.settings.release_sha256, hexLower);
+
+      // Readable from health, dashboard/summary.meta, and admin/overview.settings
+      const healthAfter = await callApi(env, '/api/v1/health', { nowMs });
+      assert.equal(healthAfter.res.status, 200);
+      assert.equal(healthAfter.json.release_sha256, hexLower);
+
+      const summaryAfter = await callApi(env, '/api/v1/dashboard/summary', { headers: viewerAuth, nowMs });
+      assert.equal(summaryAfter.res.status, 200);
+      assert.equal(summaryAfter.json.meta.release_sha256, hexLower);
+
+      const overviewAfter = await callApi(env, '/api/v1/admin/overview', { headers: adminAuth, nowMs });
+      assert.equal(overviewAfter.res.status, 200);
+      assert.equal(overviewAfter.json.settings.release_sha256, hexLower);
+
+      // Clear via null -> returns null everywhere
+      const clearNull = await callApi(env, '/api/v1/admin/settings', {
+        method: 'PUT',
+        headers: adminAuth,
+        nowMs,
+        body: { release_sha256: null },
+      });
+      assert.equal(clearNull.res.status, 200);
+      assert.equal(clearNull.json.settings.release_sha256, null);
+
+      const healthClearedNull = await callApi(env, '/api/v1/health', { nowMs });
+      assert.equal(healthClearedNull.json.release_sha256, null);
+
+      // Re-set with plain uppercase 64-hex, then clear via empty string ""
+      const putPlainUpper = await callApi(env, '/api/v1/admin/settings', {
+        method: 'PUT',
+        headers: adminAuth,
+        nowMs,
+        body: { release_sha256: hexLower.toUpperCase() },
+      });
+      assert.equal(putPlainUpper.res.status, 200);
+      assert.equal(putPlainUpper.json.settings.release_sha256, hexLower);
+
+      const clearEmpty = await callApi(env, '/api/v1/admin/settings', {
+        method: 'PUT',
+        headers: adminAuth,
+        nowMs,
+        body: { release_sha256: '' },
+      });
+      assert.equal(clearEmpty.res.status, 200);
+      assert.equal(clearEmpty.json.settings.release_sha256, null);
+
+      const summaryClearedEmpty = await callApi(env, '/api/v1/dashboard/summary', { headers: viewerAuth, nowMs });
+      assert.equal(summaryClearedEmpty.json.meta.release_sha256, null);
+
+      const overviewClearedEmpty = await callApi(env, '/api/v1/admin/overview', { headers: adminAuth, nowMs });
+      assert.equal(overviewClearedEmpty.json.settings.release_sha256, null);
     } finally {
       env.DB.close();
     }

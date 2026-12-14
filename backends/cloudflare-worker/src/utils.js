@@ -1,8 +1,10 @@
 export const SERVICE_NAME = 'agy-family-quota-monitor';
 export const SCHEMA_VERSION = 1;
-export const SERVICE_VERSION = '1.3.1';
-export const DEFAULT_LATEST_COLLECTOR_VERSION = '1.3.1';
+export const SERVICE_VERSION = '1.4.0';
+export const DEFAULT_LATEST_COLLECTOR_VERSION = '1.4.0';
 export const DEFAULT_RELEASE_DOWNLOAD_URL = '';
+export const DEFAULT_RELEASE_SHA256 = null;
+export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 export const SEMVER_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 export const DEFAULT_TIMEZONE = 'Asia/Shanghai';
 export const DEFAULT_POOL_MODE = 'shared';
@@ -364,6 +366,20 @@ export function normalizeReleaseUrl(raw) {
   }
 }
 
+export function normalizeReleaseSha256(raw) {
+  if (raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false };
+  }
+  const hex = raw.trim().replace(/^sha256:/i, '').trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(hex)) {
+    return { ok: false };
+  }
+  return { ok: true, value: hex };
+}
+
 export async function loadAppSettings(env) {
   const defaults = {
     timezone: env?.GROUP_TIMEZONE || DEFAULT_TIMEZONE,
@@ -371,6 +387,7 @@ export async function loadAppSettings(env) {
     tracking_start_ms: DEFAULT_TRACKING_START_MS,
     latest_collector_version: DEFAULT_LATEST_COLLECTOR_VERSION,
     release_download_url: DEFAULT_RELEASE_DOWNLOAD_URL,
+    release_sha256: DEFAULT_RELEASE_SHA256,
   };
   if (!env?.DB) return defaults;
   try {
@@ -394,6 +411,11 @@ export async function loadAppSettings(env) {
       } else if (row.key === 'release_download_url') {
         const url = normalizeReleaseUrl(String(row.value ?? ''));
         if (url !== null) defaults.release_download_url = url;
+      } else if (row.key === 'release_sha256') {
+        const parsedSha = normalizeReleaseSha256(
+          row.value === null || row.value === undefined ? '' : String(row.value),
+        );
+        if (parsedSha.ok) defaults.release_sha256 = parsedSha.value;
       }
     }
   } catch {

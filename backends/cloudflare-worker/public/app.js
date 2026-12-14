@@ -342,6 +342,18 @@ function safeHttpsUrl(raw) {
   }
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function normalizeReleaseSha256(raw) {
+  if (raw === null || raw === undefined) return { ok: true, value: null };
+  if (typeof raw !== 'string') return { ok: false, value: null };
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  const hex = trimmed.replace(/^sha256:/i, '').trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(hex)) return { ok: false, value: null };
+  return { ok: true, value: hex };
+}
+
 function getMemberColor(member, index = 0) {
   if (member && typeof member.avatar_color === 'string' && HEX_COLOR_RE.test(member.avatar_color)) {
     return member.avatar_color;
@@ -2882,6 +2894,7 @@ function renderSettingsForm() {
   $('admin-pool-mode').value = s.pool_mode === 'per_member' ? 'per_member' : 'shared';
   $('admin-latest-version').value = s.latest_collector_version || '';
   $('admin-release-url').value = s.release_download_url || '';
+  $('admin-release-sha256').value = s.release_sha256 || '';
   $('admin-settings-error').classList.add('hidden');
 }
 
@@ -2898,7 +2911,7 @@ async function submitSettings(ev) {
   }
   const rawVer = $('admin-latest-version').value.trim();
   if (rawVer && !parseSemverTuple(rawVer)) {
-    errEl.textContent = '最新采集器版本格式不正确，请使用语义版本号（如 1.3.0）。';
+    errEl.textContent = '最新采集器版本格式不正确，请使用语义版本号（如 1.4.0）。';
     errEl.classList.remove('hidden');
     return;
   }
@@ -2908,10 +2921,18 @@ async function submitSettings(ev) {
     errEl.classList.remove('hidden');
     return;
   }
+  const rawSha256 = $('admin-release-sha256').value.trim();
+  const parsedSha256 = normalizeReleaseSha256(rawSha256);
+  if (!parsedSha256.ok) {
+    errEl.textContent = '更新包 SHA-256 校验值格式不正确，请填写 64 位十六进制字符（支持 sha256: 前缀），或留空。';
+    errEl.classList.remove('hidden');
+    return;
+  }
   const body = {
     tracking_start_ms: ms,
     pool_mode: $('admin-pool-mode').value === 'per_member' ? 'per_member' : 'shared',
     release_download_url: rawUrl,
+    release_sha256: parsedSha256.value,
   };
   if (rawVer) body.latest_collector_version = rawVer.replace(/^v/i, '');
   const btn = $('admin-settings-save-btn');

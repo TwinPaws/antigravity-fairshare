@@ -1180,6 +1180,7 @@ export async function handleDashboardSummary(request, env, nowMs = Date.now(), a
       tracking_start_ms: settings.tracking_start_ms,
       latest_collector_version: settings.latest_collector_version,
       release_download_url: settings.release_download_url,
+      release_sha256: settings.release_sha256,
       server_time_ms: nowMs,
       role: auth?.role || 'viewer',
       admin_configured: Boolean(auth?.admin_configured),

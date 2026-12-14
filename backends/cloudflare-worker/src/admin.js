@@ -18,6 +18,7 @@ import {
   isValidQuotaShares,
   jsonResponse,
   loadAppSettings,
+  normalizeReleaseSha256,
   normalizeReleaseUrl,
   normalizeSemver,
   readJsonBody,
@@ -219,6 +220,7 @@ export async function handleAdminOverview(_request, env, nowMs = Date.now()) {
       timezone: settings.timezone,
       latest_collector_version: settings.latest_collector_version,
       release_download_url: settings.release_download_url,
+      release_sha256: settings.release_sha256,
     },
   });
 }
@@ -772,7 +774,7 @@ export async function handleAdminUpdateModelWeights(request, env, nowMs = Date.n
 
 /**
  * PUT /api/v1/admin/settings (Admin only)
- * Body: { tracking_start_ms?, pool_mode?, latest_collector_version?, release_download_url? }
+ * Body: { tracking_start_ms?, pool_mode?, latest_collector_version?, release_download_url?, release_sha256? }
  */
 export async function handleAdminUpdateSettings(request, env, nowMs = Date.now()) {
   const parsed = await readJsonBody(request, 16 * 1024);
@@ -841,7 +843,7 @@ export async function handleAdminUpdateSettings(request, env, nowMs = Date.now()
       return errorResponse(
         400,
         'INVALID_PAYLOAD',
-        'latest_collector_version must be a valid SemVer string like 1.3.0',
+        'latest_collector_version must be a valid SemVer string like 1.4.0',
       );
     }
     stmts.push(
@@ -869,11 +871,32 @@ export async function handleAdminUpdateSettings(request, env, nowMs = Date.now()
     );
   }
 
+  if (body.release_sha256 !== undefined) {
+    const parsedSha = normalizeReleaseSha256(body.release_sha256);
+    if (!parsedSha.ok) {
+      return errorResponse(
+        400,
+        'INVALID_PAYLOAD',
+        'release_sha256 must be null, empty, or a 64-character hex SHA-256 string (optional sha256: prefix)',
+      );
+    }
+    if (parsedSha.value !== null) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO app_settings (key, value, updated_at) VALUES ('release_sha256', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ).bind(parsedSha.value, nowMs),
+      );
+    } else {
+      stmts.push(env.DB.prepare(`DELETE FROM app_settings WHERE key = 'release_sha256'`));
+    }
+  }
+
   if (stmts.length === 0) {
     return errorResponse(
       400,
       'INVALID_PAYLOAD',
-      'At least one of tracking_start_ms, pool_mode, latest_collector_version, or release_download_url must be provided',
+      'At least one of tracking_start_ms, pool_mode, latest_collector_version, release_download_url, or release_sha256 must be provided',
     );
   }
 
@@ -888,6 +911,7 @@ export async function handleAdminUpdateSettings(request, env, nowMs = Date.now()
       timezone: settings.timezone,
       latest_collector_version: settings.latest_collector_version,
       release_download_url: settings.release_download_url,
+      release_sha256: settings.release_sha256,
     },
   });
 }
