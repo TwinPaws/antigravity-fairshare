@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const COLLECTOR_VERSION = '1.3.1';
+export const COLLECTOR_VERSION = '1.4.0';
 export const SCHEMA_VERSION = 1;
 export const DEFAULT_ENDPOINT = 'https://quota.example.com';
 export const DEFAULT_TIMEZONE = 'Asia/Shanghai';
@@ -14,6 +14,7 @@ export const DEFAULT_SYNC_DAYS = 7;
 export const QUOTA_STALE_MS = 21600000; // 6 hours
 export const UTC8_OFFSET_MS = 8 * 3600 * 1000;
 export const DEVICE_ID_REGEX = /^[a-zA-Z0-9._-]{3,64}$/;
+export const AUTO_UPDATE_REPO_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_COLLECTOR_ROOT = path.resolve(MODULE_DIR, '..');
@@ -28,6 +29,7 @@ const BOOLEAN_FLAGS = new Set([
   'json',
   'offline',
   'show-accounts',
+  'no-auto-update',
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -103,6 +105,27 @@ export function sanitizeDeviceId(raw) {
     return cleaned;
   }
   return null;
+}
+
+export function normalizeAutoUpdateRepo(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new Error('Invalid autoUpdateRepo: expected "owner/repo" string or null');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!AUTO_UPDATE_REPO_REGEX.test(trimmed)) {
+    throw new Error(
+      `Invalid autoUpdateRepo "${trimmed}". Expected "owner/repo" matching ${AUTO_UPDATE_REPO_REGEX}`
+    );
+  }
+  const [owner, repo] = trimmed.split('/');
+  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') {
+    throw new Error(
+      `Invalid autoUpdateRepo "${trimmed}". Owner and repository names cannot be "." or ".."`
+    );
+  }
+  return trimmed;
 }
 
 function parseBooleanValue(value) {
@@ -465,6 +488,23 @@ export function resolveConfig({
   // Proxy (null disables explicit config proxy and falls back to env/OS)
   const proxy = pick(flags.proxy, env.AGY_FAMILY_PROXY, fileConfig.proxy) || null;
 
+  // Auto-update: CLI --no-auto-update > AGY_FAMILY_AUTO_UPDATE > config.autoUpdate > false
+  const envAutoUpdate = parseBooleanValue(env.AGY_FAMILY_AUTO_UPDATE);
+  const autoUpdate = Boolean(
+    flags['no-auto-update']
+      ? false
+      : envAutoUpdate !== undefined
+        ? envAutoUpdate
+        : parseBooleanValue(fileConfig.autoUpdate) ?? false
+  );
+
+  // Auto-update repo binding: AGY_FAMILY_AUTO_UPDATE_REPO > config.autoUpdateRepo > null
+  const rawAutoUpdateRepo =
+    env.AGY_FAMILY_AUTO_UPDATE_REPO !== undefined && String(env.AGY_FAMILY_AUTO_UPDATE_REPO).trim() !== ''
+      ? env.AGY_FAMILY_AUTO_UPDATE_REPO
+      : fileConfig.autoUpdateRepo;
+  const autoUpdateRepo = normalizeAutoUpdateRepo(rawAutoUpdateRepo);
+
   // Ephemeral device id file
   const ephemeralIdFile = pick(
     flags['ephemeral-id-file'],
@@ -594,7 +634,9 @@ export function resolveConfig({
 
   return {
     collectorVersion: COLLECTOR_VERSION,
+    collectorRoot,
     configPath,
+    configFile: configPath,
     configSource: configPath ? 'file+env+cli' : 'env+cli',
     endpoint,
     insecureEndpoint,
@@ -612,6 +654,8 @@ export function resolveConfig({
     source,
     copyDb,
     proxy,
+    autoUpdate,
+    autoUpdateRepo,
     stateFile,
     lockFile,
     paths,
@@ -630,6 +674,7 @@ export function resolveConfig({
       json: Boolean(flags.json),
       offline: Boolean(flags.offline),
       showAccounts: Boolean(flags['show-accounts']),
+      noAutoUpdate: Boolean(flags['no-auto-update']),
     },
   };
 }

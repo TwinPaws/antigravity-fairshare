@@ -11,5 +11,7 @@
   "source": "auto",
   "copyDb": false,
   "ephemeral": false,
-  "proxy": null
+  "proxy": null,
+  "autoUpdate": false,
+  "autoUpdateRepo": null
 }

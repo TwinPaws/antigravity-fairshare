@@ -416,7 +416,7 @@ test('buildIngestPayload allowlist-sanitizes rate_estimate.model_multipliers, pr
       os: 'win32',
       is_ephemeral: false,
       account_mode: 'verified_account',
-      collector_version: '1.3.1',
+      collector_version: '1.4.0',
       usage_monitor_version: '1.6.2',
       sync_status: 'ok',
       sync_note: null,

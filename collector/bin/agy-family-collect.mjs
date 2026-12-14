@@ -10,6 +10,7 @@ import {
   resolveSyncWindow,
   summarizePayload,
 } from '../lib/aggregator.mjs';
+import { maybeRunAutoUpdate } from '../lib/auto-update.mjs';
 import { COLLECTOR_VERSION, resolveConfig } from '../lib/config.mjs';
 import { loadPricingCatalog } from '../lib/pricing.mjs';
 import { createCloudflareWorkerSink } from '../lib/sinks/cloudflare-worker.mjs';
@@ -49,6 +50,7 @@ Identity & Config (priority: CLI > AGY_FAMILY_* env > config file):
   --proxy <url>                Override HTTP/HTTPS proxy URL
   --plugin-dir <path>          Override usage-monitor plugin directory
   --data-dir <path>            Override usage-monitor sidecar_data directory
+  --no-auto-update             Disable background auto-update even if enabled in config/env
   -h, --help                   Show this help message
 `.trim();
   process.stdout.write(`${text}\n`);
@@ -95,6 +97,10 @@ export async function runCollectOnce({
   nowMs = null,
   httpClient = null,
   cliRunner = null,
+  updaterRunner = null,
+  windowsShell = null,
+  probeRunner = null,
+  allowGitRepo = false,
   logger = console,
   randomFn = Math.random,
   sleepFn = defaultSleep,
@@ -259,7 +265,7 @@ export async function runCollectOnce({
       throw err;
     }
 
-    writeStateAtomic(config.stateFile, {
+    const nextState = {
       ...(existingState || {}),
       deviceId: config.deviceId,
       lastAttemptAtMs: effectiveNowMs,
@@ -269,13 +275,30 @@ export async function runCollectOnce({
       lastHoursUpserted: response.hours_upserted,
       lastPoolsUpdated: response.pools_updated,
       lastError: null,
-    });
+    };
+    writeStateAtomic(config.stateFile, nextState);
 
     if (logger) {
       logger.log(
         `[sync] ok member=${response.member_id || '?'} device=${config.deviceId} status=${payload.device.sync_status} hours=${response.hours_upserted} models=${response.models_upserted} pools=${(response.pools_updated || []).join(',') || 'none'} cycles_opened=${(response.cycles_opened || []).length}`
       );
     }
+
+    // Run optional background auto-update while the single-instance lock is still held
+    const autoUpdate = await maybeRunAutoUpdate({
+      config,
+      state: nextState,
+      collectorRoot: config.collectorRoot,
+      nowMs: effectiveNowMs,
+      platform: platform ?? config.os,
+      homedir: resolvedHome,
+      httpClient,
+      updaterRunner,
+      windowsShell,
+      probeRunner,
+      allowGitRepo,
+      logger,
+    });
 
     return {
       ok: true,
@@ -285,6 +308,7 @@ export async function runCollectOnce({
       summary,
       result: response,
       payload,
+      autoUpdate,
     };
   } finally {
     lock.release();
