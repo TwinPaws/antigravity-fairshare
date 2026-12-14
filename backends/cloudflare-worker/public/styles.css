@@ -1278,33 +1278,6 @@ a.badge-update:hover {
 .cap-pill.cap-manual_override::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); margin-right: 3px; }
 .cap-pill.cap-default_baseline::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--status-stale); margin-right: 3px; }
 
-.weight-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--status-amber);
-  background: var(--status-amber-bg);
-  border: 1px solid rgba(217, 119, 6, 0.26);
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-  max-width: 100%;
-}
-.weight-pill-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 140px;
-}
-.weight-pill strong { font-weight: 800; }
-.weight-pill.weight-manual_override {
-  color: var(--accent);
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-}
-
 .alloc-official { font-size: 12.5px; color: var(--text-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .alloc-official strong { color: var(--text-primary); font-size: 14px; font-weight: 800; }
 .alloc-official.is-partial {
@@ -2636,7 +2609,6 @@ th[aria-sort="ascending"] .th-sort::after { opacity: 0.85; transform: rotate(180
   .weight-input-wrap { flex: 1 1 auto; width: auto; }
   .weight-auto-meta { white-space: normal; }
   .weights-pool-card { padding: 10px; }
-  .weight-pill-name { max-width: 115px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

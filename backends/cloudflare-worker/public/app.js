@@ -1165,18 +1165,6 @@ function renderAllocPool(p, is5h, colorFor, memberById, range) {
     : null;
   const poolDualDiff = hasDualCostDiff(totalQuotaUsd, totalRawUsd);
 
-  const activeWeights = (Array.isArray(p.model_weights) ? p.model_weights : []).filter((w) => {
-    const mult = Number(w?.effective_multiplier);
-    return Number.isFinite(mult) && Math.abs(mult - 1) >= 0.05;
-  });
-  const weightBadgesHtml = activeWeights.map((w) => {
-    const label = String(w.model_label || w.series_key || '').trim() || '模型';
-    const srcKey = w.source === 'manual_override' || w.source === 'calibrated' ? w.source : 'default';
-    const meta = weightSourceMeta(srcKey);
-    const tip = `${label} 扣额倍率 ${formatMultiplier(w.effective_multiplier)}（${meta.label} · ${formatWeightAutoText(w)}）`;
-    return `<span class="weight-pill weight-${escapeHtml(srcKey)}" title="${escapeHtml(tip)}"><span class="weight-pill-name">${escapeHtml(label)}</span><strong>${escapeHtml(formatMultiplier(w.effective_multiplier))}</strong></span>`;
-  }).join('');
-
   // Build counter-clockwise Donut segments (scaled cleanly if total > 100%)
   const cx = 72;
   const cy = 72;
@@ -1400,7 +1388,6 @@ function renderAllocPool(p, is5h, colorFor, memberById, range) {
           <span class="pool-mark pool-mark-sm" aria-hidden="true">${escapeHtml(POOL_MARKS[poolKey] || '·')}</span>
           <h3 class="alloc-pool-name">${escapeHtml(poolName)}</h3>
           <span class="cap-pill cap-${escapeHtml(src)}" title="${escapeHtml(capTitleParts.join(' · '))}">满池 <strong>${escapeHtml(formatUsdCap(cap))}</strong>${is5h ? '/5h' : '/周'} · ${escapeHtml(srcLabel)}</span>
-          ${weightBadgesHtml}
         </div>
         ${officialHeaderHtml}
       </div>
