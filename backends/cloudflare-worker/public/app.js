@@ -2911,7 +2911,7 @@ async function submitSettings(ev) {
   }
   const rawVer = $('admin-latest-version').value.trim();
   if (rawVer && !parseSemverTuple(rawVer)) {
-    errEl.textContent = '最新采集器版本格式不正确，请使用语义版本号（如 1.4.0）。';
+    errEl.textContent = '最新采集器版本格式不正确，请使用语义版本号（如 1.4.1）。';
     errEl.classList.remove('hidden');
     return;
   }

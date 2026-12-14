@@ -13,16 +13,17 @@
 1. 确保本机已安装 **Node.js >= 22.5 LTS**（[https://nodejs.org/](https://nodejs.org/)）。
 2. 前往 GitHub Releases 下载成员成品包 `agy-family-client-vX.Y.Z.zip`（或下载仓库 ZIP）并解压到固定目录（安装后请不要删除该目录）。
 3. 直接双击根目录的 **`Windows一键安装.bat`**。
-4. 若 `collector\config.json` 尚不存在，脚本会自动进入 **4 步交互式向导**：
+4. 若 `collector\config.json` 尚不存在，脚本会自动进入 **5 步交互式向导**：
    - **步骤 1**：粘贴管理员发给你的 **家庭看板网址**（`https://...`）。
    - **步骤 2**：自动调用 `agy-family-doctor.mjs --show-accounts --offline --json` 扫描本机 `usage-monitor` 中的 Google 账号，显示编号列表（如 `[1] your-family@gmail.com`），直接回车或输入序号即可（若本机尚未产生账本，可直接手输邮箱）。
    - **步骤 3**：粘贴管理员私发给你的个人 `Token`。
    - **步骤 4**：确认设备名称（默认为当前电脑主机名；如同时在公司电脑、家里笔记本两台设备使用，请起不同的名字以便看板区分，后端会自动叠加两台设备的用量）。
+   - **步骤 5**：后台静默自动更新开关（直接回车默认开启，并自动从服务端 `/api/v1/health` 绑定 GitHub 仓库来源；也可输入 `N` 关闭）。
 5. 向导会自动生成 `collector\config.json`，注册无黑框闪烁的静默计划任务（每 **10 分钟**运行一次，支持电池运行与唤醒补跑），运行环境自检，并立即按配置的起算日期回填历史数据。
 
 **Windows 常用双击入口**：
 - **`Windows一键安装.bat`**：首次安装或更新定时任务
-- **`Windows一键更新.bat`**：自动检查云端最新版并原地升级采集器（自动兼容 Git 克隆与 ZIP 解压版，严格保留 `collector\config.json` 与 `state.json`，升级后自动自检并同步新版本号到看板）
+- **`Windows一键更新.bat`**：自动检查云端最新版并原地升级采集器（自动兼容 Git 克隆与 ZIP 解压版，严格保留 `collector\config.json` 与 `state.json`，升级后自动自检并同步新版本号到看板），并可按提示敲回车一键开启或关闭后台静默自动更新（无需手改 `config.json`）
 - **`Windows一键自检.bat`**：只读检查 Node、计划任务状态、账本白名单、网络连通性与隐私安全校验（不修改任何系统设置）
 - **`Windows一键卸载.bat`**：停止并移除计划任务与 VBScript 启动器（默认保留 `collector\config.json`，绝不触碰 `usage-monitor` 数据）
 
@@ -65,7 +66,7 @@ chmod +x scripts/*.sh
 - 自动解析 `node` 绝对路径并写入 `~/Library/LaunchAgents/io.agy-family.quota-monitor.plist`（每 600 秒静默执行）
 - `collector/config.json` 自动以 `0600` 权限保存
 - 日志位置：`~/Library/Logs/agy-family-quota/`
-- 一键更新：`./scripts/update-unix.sh`（原地更新且保留 `collector/config.json` 与 `state.json`）
+- 一键更新：`./scripts/update-unix.sh`（原地更新且保留 `collector/config.json` 与 `state.json`，并可按提示敲回车一键开启或关闭后台静默自动更新）
 - 卸载：`./scripts/uninstall-macos.sh`（加 `--remove-config` 可同时删除 `collector/config.json`）
 
 ---
@@ -90,7 +91,7 @@ chmod +x scripts/*.sh
 
 - 优先安装 `~/.config/systemd/user/agy-family-quota.{service,timer}`（每 10 分钟 + 30s 随机抖动）
 - 若环境无可用的 `systemd --user`（如 WSL / 无桌面容器），自动回退到当前用户 `crontab`
-- 一键更新：`./scripts/update-unix.sh`（原地更新且保留 `collector/config.json` 与 `state.json`）
+- 一键更新：`./scripts/update-unix.sh`（原地更新且保留 `collector/config.json` 与 `state.json`，并可按提示敲回车一键开启或关闭后台静默自动更新）
 - 卸载：`./scripts/uninstall-linux.sh`（加 `--remove-config` 可同时删除 `collector/config.json`）
 
 ---
@@ -252,12 +253,12 @@ curl https://<你的自定义域名>/api/v1/health
 管理员发布新版采集器时，在仓库根目录运行打包脚本生成成员端 ZIP 与 `.sha256` 校验文件：
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\pack-client.ps1 -Version v1.4.0
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\pack-client.ps1 -Version v1.4.1
 ```
 
-脚本会在输出目录同时生成 `agy-family-client-v1.4.0.zip` 与 `agy-family-client-v1.4.0.zip.sha256`，并在终端打印 `[ OK ] SHA-256: <64位十六进制>`。完成 GitHub Release 上传后，用管理员口令登录看板，打开 **「⚙️ 家庭管理 → 系统设置」**：
+脚本会在输出目录同时生成 `agy-family-client-v1.4.1.zip` 与 `agy-family-client-v1.4.1.zip.sha256`，并在终端打印 `[ OK ] SHA-256: <64位十六进制>`。完成 GitHub Release 上传后，用管理员口令登录看板，打开 **「⚙️ 家庭管理 → 系统设置」**：
 
-1. **最新采集器版本号**：填写新版本号（如 `1.4.0`）。
+1. **最新采集器版本号**：填写新版本号（如 `1.4.1`）。
 2. **更新包 / Release 下载链接**：填写 GitHub Release 页面链接或 `.zip` 直链（仅支持 `https://`）。
 3. **更新包 SHA-256 校验值**：粘贴打包脚本输出的 64 位十六进制 SHA-256（支持直接粘贴带 `sha256:` 前缀的字符串；留空则不强制校验，但客户端后台静默自动更新必须填写该项才会生效）。
 
@@ -298,7 +299,7 @@ node collector/bin/agy-family-collect.mjs --once --dry-run --since YYYY-MM-DD
 - 后端已内置自动检测状态机，检测到周剩余百分比异常回满时会自动切分新周期，并在看板额度卡片上标出 **🎉 福利提前重置**。
 - 如果希望立刻手动切分新周期，或需要撤销一次误判重置，直接点击看板右上角的 **「手动新开周期」** 按钮即可实时生效，无需任何成员重新同步。
 
-### 5. 更新包校验与可选后台静默自动更新
+### 5. 更新包校验与后台静默自动更新
 
 - **手动更新指定校验值或锁定仓库**：
   ```powershell
@@ -313,11 +314,14 @@ node collector/bin/agy-family-collect.mjs --once --dry-run --since YYYY-MM-DD
     --allowed-repo "owner/repo" \
     --expected-sha256 "<64位十六进制SHA-256>"
   ```
-- **开启后台静默自动更新（默认关闭）**：在 `collector/config.json` 中显式启用 `"autoUpdate": true`，建议同时配置 `"autoUpdateRepo": "owner/repo"` 锁定 GitHub 仓库来源：
-  ```json
-  "autoUpdate": true,
-  "autoUpdateRepo": "owner/repo"
-  ```
+- **开启或关闭后台静默自动更新（无需手改 `config.json`）**：
+  - **首次安装**：三平台安装向导第 5 步直接回车即可默认开启，并自动绑定 GitHub 仓库来源；管理员在网页后台生成的成员 `config.json` 同样默认包含 `"autoUpdate": true` 并自动从服务端 `release_download_url` 绑定 `autoUpdateRepo`。
+  - **已安装成员一键切换**：直接双击运行 `Windows一键更新.bat`（macOS / Linux 运行 `./scripts/update-unix.sh`），按提示敲回车即可一键开启或关闭后台静默自动更新（已开启时直接回车默认保持开启，防止误触关闭），并自动从 `/api/v1/health` 绑定仓库来源。
+  - 对应 `collector/config.json` 字段参考（如需手动调整）：
+    ```json
+    "autoUpdate": true,
+    "autoUpdateRepo": "owner/repo"
+    ```
   - 仅在管理员已在看板「系统设置」同时配置有效 `https://` `release_download_url` 与合法 64 位 `release_sha256` 时才会触发。
   - 自动跳过包含 `.git` 的开发克隆目录，避免覆盖本地代码；如单次升级失败会记录到 `collector/state.json` 并冷却 6 小时，且不影响正常的用量同步。
   - 临时禁用可通过命令行传入 `--no-auto-update` 或设置环境变量 `AGY_FAMILY_AUTO_UPDATE=0`。

@@ -1,6 +1,6 @@
 {
   "name": "agy-family-collector",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Zero-dependency local usage and quota collector for Antigravity Family Quota Monitor",
   "type": "module",
   "engines": {

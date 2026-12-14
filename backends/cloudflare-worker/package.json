@@ -1,6 +1,6 @@
 {
   "name": "agy-family-quota-worker",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "type": "module",
   "description": "Antigravity Family Quota Monitor — Cloudflare Worker + D1 backend",

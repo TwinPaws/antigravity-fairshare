@@ -1,7 +1,7 @@
 export const SERVICE_NAME = 'agy-family-quota-monitor';
 export const SCHEMA_VERSION = 1;
-export const SERVICE_VERSION = '1.4.0';
-export const DEFAULT_LATEST_COLLECTOR_VERSION = '1.4.0';
+export const SERVICE_VERSION = '1.4.1';
+export const DEFAULT_LATEST_COLLECTOR_VERSION = '1.4.1';
 export const DEFAULT_RELEASE_DOWNLOAD_URL = '';
 export const DEFAULT_RELEASE_SHA256 = null;
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;

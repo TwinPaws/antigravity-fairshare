@@ -34,17 +34,18 @@
 
 1. **下载成员包**：前往本仓库右侧 **`Releases`** 页面下载最新版 `agy-family-client-vX.Y.Z.zip`（或点击页面右上角 **`Code` → `Download ZIP`**），解压到任意**固定目录**（例如 `D:\Tools\agy-family-quota`，安装后请保留此目录不要删除）。
 2. **双击安装**：直接双击根目录的 **`Windows一键安装.bat`**。
-3. **按向导 4 步回车（约 30 秒）**：
+3. **按向导 5 步回车（约 30 秒）**：
    - **第 1 步**：粘贴管理员发给你的 **家庭看板网址**（`https://...`）；
    - **第 2 步**：向导会自动扫描本机 `usage-monitor` 账本中的 Google 账号列表，输入家庭组账号序号（或直接回车选 `[1]`）；
    - **第 3 步**：粘贴管理员私发给你的 **个人专属 Token**；
-   - **第 4 步**：确认设备名称（默认电脑主机名；如果你同时在公司/家里两台电脑用，用同一把个人 Token，只需把设备名分别填成如 `公司电脑`、`家里笔记本`，后台会自动叠加统计）。
+   - **第 4 步**：确认设备名称（默认电脑主机名；如果你同时在公司/家里两台电脑用，用同一把个人 Token，只需把设备名分别填成如 `公司电脑`、`家里笔记本`，后台会自动叠加统计）；
+   - **第 5 步**：后台静默自动更新开关（直接回车默认开启，并自动从服务端绑定官方 GitHub 仓库来源；也可输入 `N` 关闭）。
 4. **自动完成**：脚本会自动注册**每 10 分钟静默后台任务（零黑框弹窗、支持笔记本电池运行与休眠唤醒补跑）**，执行环境自检，并立即回填本周期历史数据。
 5. **查看看板**：在浏览器打开**管理员发给你的家庭看板网址**，输入家庭看板口令即可实时查看！
 
 > **日常维护**：
 > - 看到看板提示「⬆️ 有新版」时原地升级（保留配置不重填）：双击根目录 **`Windows一键更新.bat`**（服务端配置 `release_sha256` 后，更新脚本会在解压前强制校验压缩包 SHA-256）
-> - 可选后台静默自动更新：默认关闭（`"autoUpdate": false`）；在 `collector\config.json` 中设为 `"autoUpdate": true`（建议同时设置 `"autoUpdateRepo": "owner/repo"` 锁定来源仓库），且管理员已在后台填写 `release_download_url` 与 `release_sha256` 时，定时任务会在同步成功后自动校验并静默升级（自动跳过 Git 克隆目录，失败后冷却 6 小时）
+> - 后台静默自动更新一键开关：安装向导第 5 步回车默认开启（管理后台生成的 `config.json` 亦默认开启并自动绑定仓库）；已安装成员无需手改 `config.json`，双击运行 **`Windows一键更新.bat`**（macOS / Linux 运行 `./scripts/update-unix.sh`）按提示敲回车即可一键开启或关闭，并自动从 `/api/v1/health` 绑定 GitHub 仓库来源。管理员在后台填写 `release_download_url` 与 `release_sha256` 后，定时任务会在同步成功后自动校验 SHA-256 并静默升级（自动跳过 Git 克隆目录，失败后冷却 6 小时）
 > - 随时排查状态 / 验证隐私数据：双击根目录 **`Windows一键自检.bat`**
 > - 随时停止并移除定时任务：双击根目录 **`Windows一键卸载.bat`**
 > - *（如果管理员已经发给你现成的 `config.json`，直接放进 `collector\config.json` 再双击安装，会自动跳过向导直接完成。）*
@@ -57,7 +58,7 @@ chmod +x scripts/*.sh
 ./scripts/install-macos.sh
 ```
 
-脚本同样会自动启动 4 步交互式配置向导（看板网址 → 扫描本机账号 → 粘贴 Token → 确认设备名），注册 `launchd` 每 10 分钟静默任务并完成首次回填。一键更新运行 `./scripts/update-unix.sh`，卸载运行 `./scripts/uninstall-macos.sh`。
+脚本同样会自动启动 5 步交互式配置向导（看板网址 → 扫描本机账号 → 粘贴 Token → 确认设备名 → 后台自动更新开关），注册 `launchd` 每 10 分钟静默任务并完成首次回填。一键更新与开关自动更新运行 `./scripts/update-unix.sh`，卸载运行 `./scripts/uninstall-macos.sh`。
 
 ### Linux 成员（`systemd --user` / `crontab` 自动适配）
 
@@ -178,7 +179,7 @@ npm run deploy
    - 在 **「周期与起算」** 设置统计起算时间，并在 **「系统设置」** 填入 GitHub Releases 链接与打包产物输出的 `SHA-256` 校验值，成员即可通过 `Windows一键更新.bat` / `scripts/update-unix.sh` 或可选 `autoUpdate` 安全升级。
 2. 如需给成员打包不含后端源码的纯净客户端 ZIP（同时自动生成 `.zip.sha256` 校验文件），在仓库根目录运行：
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\pack-client.ps1 -Version v1.4.0
+   powershell -ExecutionPolicy Bypass -File .\scripts\pack-client.ps1 -Version v1.4.1
    ```
 
 ---
@@ -228,7 +229,7 @@ Cloudflare Worker + D1 (https://<你的自定义域名>)
 │       ├── public/                        # 家庭看板静态单页应用（零 CDN）
 │       └── scripts/manage-members.mjs     # 成员创建、令牌轮换与停用脚本
 └── scripts/                               # 跨平台安装 / 更新 / 打包 / 自检 / 卸载 / Colab 脚本
-    ├── install-windows.ps1                # Windows 4 步交互式向导 + 无黑框计划任务安装
+    ├── install-windows.ps1                # Windows 5 步交互式向导 + 无黑框计划任务安装
     ├── update-windows.ps1                 # Windows 一键原地升级（保留 config.json / state.json）
     ├── doctor-windows.ps1                 # Windows 只读自检脚本
     ├── uninstall-windows.ps1              # Windows 计划任务卸载脚本

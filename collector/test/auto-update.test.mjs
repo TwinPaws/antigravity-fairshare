@@ -54,7 +54,7 @@ function makeTempLayout(prefix = 'agy-autoupdate-test-') {
   return { root, collectorRoot, configFile, stateFile, lockFile };
 }
 
-test('version constants and config.example.json match v1.4.0 with autoUpdate defaults', () => {
+test('version constants and config.example.json match v1.4.1 with autoUpdate defaults', () => {
   const testDir = path.dirname(fileURLToPath(import.meta.url));
   const collectorDir = path.resolve(testDir, '..');
   const pkg = JSON.parse(fs.readFileSync(path.join(collectorDir, 'package.json'), 'utf8'));
@@ -62,8 +62,8 @@ test('version constants and config.example.json match v1.4.0 with autoUpdate def
     fs.readFileSync(path.join(collectorDir, 'config.example.json'), 'utf8')
   );
 
-  assert.equal(COLLECTOR_VERSION, '1.4.0');
-  assert.equal(pkg.version, '1.4.0');
+  assert.equal(COLLECTOR_VERSION, '1.4.1');
+  assert.equal(pkg.version, '1.4.1');
   assert.equal(exampleCfg.autoUpdate, false);
   assert.equal(exampleCfg.autoUpdateRepo, null);
 });

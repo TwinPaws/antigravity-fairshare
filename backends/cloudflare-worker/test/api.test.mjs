@@ -144,8 +144,8 @@ describe('Health, Routing & Static Assets', () => {
         ok: true,
         service: 'agy-family-quota-monitor',
         schema_version: 1,
-        version: '1.4.0',
-        latest_collector_version: '1.4.0',
+        version: '1.4.1',
+        latest_collector_version: '1.4.1',
         release_download_url: '',
         release_sha256: null,
         timezone: 'Asia/Shanghai',
@@ -1985,6 +1985,8 @@ describe('v1.1 Admin Management API (/api/v1/admin/*)', () => {
       assert.equal(createA.json.config_json.token, createA.json.token);
       assert.deepEqual(createA.json.config_json.allowedAccounts, ['hajimi@gmail.com']);
       assert.equal(createA.json.config_json.endpoint, BASE_URL);
+      assert.equal(createA.json.config_json.autoUpdate, true);
+      assert.equal(createA.json.config_json.autoUpdateRepo, null);
 
       // Duplicate member_id -> 409 CONFLICT
       const dup = await callApi(env, '/api/v1/admin/members', {
@@ -2091,6 +2093,8 @@ describe('v1.1 Admin Management API (/api/v1/admin/*)', () => {
       assert.equal(rotate.res.status, 200);
       assert.ok(rotate.json.token.startsWith('agy_mem_'));
       assert.notEqual(rotate.json.token, createB.json.token);
+      assert.equal(rotate.json.config_json.autoUpdate, true);
+      assert.equal(rotate.json.config_json.autoUpdateRepo, null);
 
       // Old token rejected, new token accepted
       const oldTokRes = await callApi(env, '/api/v1/ingest', {
@@ -2269,8 +2273,8 @@ describe('v1.4.0 release_sha256 Validation, Persistence & API Exposure', () => {
       // Default state is null across all 3 read endpoints
       const initHealth = await callApi(env, '/api/v1/health', { nowMs });
       assert.equal(initHealth.res.status, 200);
-      assert.equal(initHealth.json.version, '1.4.0');
-      assert.equal(initHealth.json.latest_collector_version, '1.4.0');
+      assert.equal(initHealth.json.version, '1.4.1');
+      assert.equal(initHealth.json.latest_collector_version, '1.4.1');
       assert.equal(initHealth.json.release_sha256, null);
 
       const initSummary = await callApi(env, '/api/v1/dashboard/summary', { headers: viewerAuth, nowMs });
@@ -2372,6 +2376,84 @@ describe('v1.4.0 release_sha256 Validation, Persistence & API Exposure', () => {
 
       const overviewClearedEmpty = await callApi(env, '/api/v1/admin/overview', { headers: adminAuth, nowMs });
       assert.equal(overviewClearedEmpty.json.settings.release_sha256, null);
+    } finally {
+      env.DB.close();
+    }
+  });
+});
+
+describe('v1.4.1 Admin Generated config_json Auto-Update & Repo Binding', () => {
+  it('enables autoUpdate by default and extracts autoUpdateRepo from GitHub release_download_url on member create and token rotate', async () => {
+    const env = createTestEnv();
+    try {
+      const nowMs = T0_MS + 10 * HOUR_MS;
+      const adminAuth = { Authorization: `Bearer ${env.FAMILY_ADMIN_TOKEN}` };
+
+      // 1. Without release_download_url -> autoUpdate: true, autoUpdateRepo: null
+      const createUnset = await callApi(env, '/api/v1/admin/members', {
+        method: 'POST',
+        headers: adminAuth,
+        nowMs,
+        body: { member_id: 'alice', display_name: 'Alice', email: 'alice@gmail.com' },
+      });
+      assert.equal(createUnset.res.status, 201);
+      assert.equal(createUnset.json.config_json.autoUpdate, true);
+      assert.equal(createUnset.json.config_json.autoUpdateRepo, null);
+
+      const rotateUnset = await callApi(env, '/api/v1/admin/members/alice/rotate-token', {
+        method: 'POST',
+        headers: adminAuth,
+        nowMs: nowMs + 1000,
+      });
+      assert.equal(rotateUnset.res.status, 200);
+      assert.equal(rotateUnset.json.config_json.autoUpdate, true);
+      assert.equal(rotateUnset.json.config_json.autoUpdateRepo, null);
+
+      // 2. With GitHub release_download_url -> extracts owner/repo on both create and rotate
+      const setGithubUrl = await callApi(env, '/api/v1/admin/settings', {
+        method: 'PUT',
+        headers: adminAuth,
+        nowMs: nowMs + 2000,
+        body: { release_download_url: 'https://github.com/TwinPaws/antigravity-fairshare/releases/latest' },
+      });
+      assert.equal(setGithubUrl.res.status, 200);
+
+      const createGithub = await callApi(env, '/api/v1/admin/members', {
+        method: 'POST',
+        headers: adminAuth,
+        nowMs: nowMs + 3000,
+        body: { member_id: 'bob', display_name: 'Bob', email: 'bob@gmail.com' },
+      });
+      assert.equal(createGithub.res.status, 201);
+      assert.equal(createGithub.json.config_json.autoUpdate, true);
+      assert.equal(createGithub.json.config_json.autoUpdateRepo, 'TwinPaws/antigravity-fairshare');
+
+      const rotateGithub = await callApi(env, '/api/v1/admin/members/bob/rotate-token', {
+        method: 'POST',
+        headers: adminAuth,
+        nowMs: nowMs + 4000,
+      });
+      assert.equal(rotateGithub.res.status, 200);
+      assert.equal(rotateGithub.json.config_json.autoUpdate, true);
+      assert.equal(rotateGithub.json.config_json.autoUpdateRepo, 'TwinPaws/antigravity-fairshare');
+
+      // 3. With non-GitHub HTTPS release_download_url -> autoUpdate: true, autoUpdateRepo: null
+      const setOtherUrl = await callApi(env, '/api/v1/admin/settings', {
+        method: 'PUT',
+        headers: adminAuth,
+        nowMs: nowMs + 5000,
+        body: { release_download_url: 'https://downloads.example.com/agy-family-client-v1.4.1.zip' },
+      });
+      assert.equal(setOtherUrl.res.status, 200);
+
+      const rotateOther = await callApi(env, '/api/v1/admin/members/alice/rotate-token', {
+        method: 'POST',
+        headers: adminAuth,
+        nowMs: nowMs + 6000,
+      });
+      assert.equal(rotateOther.res.status, 200);
+      assert.equal(rotateOther.json.config_json.autoUpdate, true);
+      assert.equal(rotateOther.json.config_json.autoUpdateRepo, null);
     } finally {
       env.DB.close();
     }

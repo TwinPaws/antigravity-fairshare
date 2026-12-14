@@ -32,6 +32,7 @@ const MEMBER_ID_RE = /^[a-z0-9_-]{2,32}$/;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const DEFAULT_AVATAR_COLOR = '#3b82f6';
 const DEFAULT_ENDPOINT = 'https://quota.example.com';
+const GITHUB_REPO_URL_RE = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:\/|$)/i;
 
 function generateMemberToken() {
   const bytes = new Uint8Array(24);
@@ -58,6 +59,16 @@ function buildCollectorConfigJson(request, settings, { memberId, displayName, to
     // keep default endpoint
   }
   const emails = parseEmailList(email);
+  let detectedRepo = null;
+  if (typeof settings?.release_download_url === 'string') {
+    const match = settings.release_download_url.trim().match(GITHUB_REPO_URL_RE);
+    if (match) {
+      const [owner, repo] = match[1].split('/');
+      if (owner !== '.' && owner !== '..' && repo !== '.' && repo !== '..') {
+        detectedRepo = match[1];
+      }
+    }
+  }
   return {
     endpoint,
     token,
@@ -67,6 +78,8 @@ function buildCollectorConfigJson(request, settings, { memberId, displayName, to
     deviceLabel: `${displayName || memberId}-PC`,
     syncDays: 7,
     proxy: null,
+    autoUpdate: true,
+    autoUpdateRepo: detectedRepo,
   };
 }
 
@@ -843,7 +856,7 @@ export async function handleAdminUpdateSettings(request, env, nowMs = Date.now()
       return errorResponse(
         400,
         'INVALID_PAYLOAD',
-        'latest_collector_version must be a valid SemVer string like 1.4.0',
+        'latest_collector_version must be a valid SemVer string like 1.4.1',
       );
     }
     stmts.push(

@@ -4,6 +4,17 @@ All notable changes to **Antigravity Family Group Quota Monitor** are documented
 
 ---
 
+## [v1.4.1] — 2026-12-15
+
+### Added
+- **Interactive Background Auto-Update Toggle in Updaters (`Windows一键更新.bat`, `scripts/update-windows.ps1`, `scripts/update-unix.sh`)**:
+  - Adds a one-key interactive prompt to enable or disable background silent auto-updates without editing `collector/config.json`. Automatically reads `/api/v1/health` to bind `autoUpdateRepo` (`owner/repo`) from `release_download_url` and protects an enabled configuration against accidental bare Enter keypresses.
+- **Default-On Auto-Update in Setup Wizards & Admin Config Templates (`scripts/install-{windows.ps1,macos.sh,linux.sh}`, `backends/cloudflare-worker/src/admin.js`)**:
+  - Adds Step 5/5 to the Windows, macOS, and Linux first-time setup wizards with Enter defaulting to enabled (`autoUpdate: true`) and automatic GitHub repository binding.
+  - Admin Panel generated member `config.json` (on member creation and token rotation) now includes `autoUpdate: true` and auto-detected `autoUpdateRepo` parsed from the configured GitHub `release_download_url` (`null` when unset or non-GitHub).
+
+---
+
 ## [v1.4.0] — 2026-12-14
 
 ### Added
