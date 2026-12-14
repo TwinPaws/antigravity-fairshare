@@ -265,6 +265,13 @@ export function aggregateStepsToHourly(steps, catalog, { effectiveMinMs = 0, max
 }
 
 const SAFE_RATE_SOURCE_REGEX = /^[a-z0-9_-]{1,32}$/;
+const SAFE_SERIES_KEY_REGEX = /^[a-z0-9][a-z0-9-]{1,63}$/;
+const SAFE_MODEL_LABEL_REGEX = /^[A-Za-z0-9 ._()&-]{1,64}$/;
+const MAX_MODEL_MULTIPLIERS = 32;
+const MIN_MODEL_MULTIPLIER = 0.1;
+const MAX_MODEL_MULTIPLIER = 20;
+const MIN_MODEL_MULTIPLIER_SAMPLES = 5;
+const MAX_MODEL_MULTIPLIER_SAMPLES = 10000000;
 
 function sanitizeBoundedUsd(value) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
@@ -299,13 +306,70 @@ function sanitizeRateSource(value) {
   return SAFE_RATE_SOURCE_REGEX.test(normalized) ? normalized : null;
 }
 
+function sanitizeModelMultipliers(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const bySeries = new Map();
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const seriesKey = typeof item.series_key === 'string' ? item.series_key.trim().toLowerCase() : '';
+    if (!SAFE_SERIES_KEY_REGEX.test(seriesKey)) continue;
+    const modelLabel = typeof item.model_label === 'string' ? item.model_label.trim() : '';
+    if (!SAFE_MODEL_LABEL_REGEX.test(modelLabel)) continue;
+
+    if (
+      item.multiplier === null ||
+      item.multiplier === undefined ||
+      item.multiplier === '' ||
+      typeof item.multiplier === 'boolean'
+    ) {
+      continue;
+    }
+    const multNum = Number(item.multiplier);
+    if (!Number.isFinite(multNum) || multNum < MIN_MODEL_MULTIPLIER || multNum > MAX_MODEL_MULTIPLIER) {
+      continue;
+    }
+    const multiplier = Math.round(multNum * 100) / 100;
+
+    if (
+      item.samples === null ||
+      item.samples === undefined ||
+      item.samples === '' ||
+      typeof item.samples === 'boolean'
+    ) {
+      continue;
+    }
+    const samplesNum = Number(item.samples);
+    if (
+      !Number.isInteger(samplesNum) ||
+      samplesNum < MIN_MODEL_MULTIPLIER_SAMPLES ||
+      samplesNum > MAX_MODEL_MULTIPLIER_SAMPLES
+    ) {
+      continue;
+    }
+
+    const prev = bySeries.get(seriesKey);
+    if (!prev || samplesNum > prev.samples) {
+      bySeries.set(seriesKey, {
+        series_key: seriesKey,
+        model_label: modelLabel,
+        multiplier,
+        samples: samplesNum,
+      });
+    }
+  }
+  return Array.from(bySeries.values())
+    .sort((a, b) => (a.series_key < b.series_key ? -1 : a.series_key > b.series_key ? 1 : 0))
+    .slice(0, MAX_MODEL_MULTIPLIERS);
+}
+
 function sanitizeRateEstimate(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const eq5h = sanitizeBoundedUsd(raw.eq_full_5h_usd);
   const eqWeekly = sanitizeBoundedUsd(raw.eq_full_weekly_usd);
-  if (eq5h === null && eqWeekly === null) return null;
+  const modelMultipliers = sanitizeModelMultipliers(raw.model_multipliers);
+  if (eq5h === null && eqWeekly === null && modelMultipliers.length === 0) return null;
 
-  return {
+  const result = {
     eq_full_5h_usd: eq5h,
     eq_full_weekly_usd: eqWeekly,
     rate_5h_pct_per_usd: eq5h !== null ? sanitizePositiveRate(raw.rate_5h_pct_per_usd) : null,
@@ -315,6 +379,10 @@ function sanitizeRateEstimate(raw) {
     source_5h: eq5h !== null ? sanitizeRateSource(raw.source_5h) : null,
     source_weekly: eqWeekly !== null ? sanitizeRateSource(raw.source_weekly) : null,
   };
+  if (modelMultipliers.length > 0) {
+    result.model_multipliers = modelMultipliers;
+  }
+  return result;
 }
 
 function sanitizeQuotaSnapshot(raw) {
@@ -543,6 +611,10 @@ export function summarizePayload(payload) {
         ? {
             eq_full_5h_usd: p.rate_estimate.eq_full_5h_usd,
             eq_full_weekly_usd: p.rate_estimate.eq_full_weekly_usd,
+            ...(Array.isArray(p.rate_estimate.model_multipliers) &&
+            p.rate_estimate.model_multipliers.length > 0
+              ? { model_multipliers_count: p.rate_estimate.model_multipliers.length }
+              : {}),
           }
         : {}),
     })),

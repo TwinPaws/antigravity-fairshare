@@ -327,3 +327,159 @@ test('resolveSyncWindow auto-expands up to 30 days when lastSuccessAtMs is >5 da
   });
   assert.equal(clamped.effectiveMinMs, DEFAULT_TRACKING_START_MS);
 });
+
+test('buildIngestPayload allowlist-sanitizes rate_estimate.model_multipliers, preserves 1x hourly cost_usd, and assertNoPiiLeak blocks injected PII', () => {
+  const catalog = createPricingCatalogFromObject({
+    schemaVersion: 1,
+    pricing: {
+      'gemini-4-carbon-high': { input: 2, cache: 0.2, output: 12, short: 'carbon-4-high', family: 'Gemini' },
+    },
+  });
+
+  // 1M input ($2) + 1M output ($12) = $14.00 raw 1x API cost
+  const hourly = aggregateStepsToHourly(
+    [
+      {
+        cascadeId: 'conv-carbon',
+        billingMs: DEFAULT_TRACKING_START_MS + 1000,
+        flags: 4,
+        modelKey: 'gemini-4-carbon-high',
+        inputTokens: 1_000_000,
+        cacheReadTokens: 0,
+        outputTokens: 1_000_000,
+        thinkingTokens: 0,
+      },
+    ],
+    catalog,
+    { effectiveMinMs: DEFAULT_TRACKING_START_MS }
+  );
+
+  // Build 35 valid multipliers plus poisoned/invalid entries to test cap (32) and strict allowlist
+  const rawMultipliers = [
+    {
+      series_key: 'gemini-4-carbon',
+      model_label: 'Gemini 4 Carbon',
+      multiplier: 3,
+      samples: 40,
+      email: 'leak@gmail.com',
+      cascade_id: 'secret-cascade',
+    },
+    {
+      // Poisoned email in model_label -> stripped by allowlist
+      series_key: 'bad-email-model',
+      model_label: 'leak@gmail.com',
+      multiplier: 2,
+      samples: 10,
+    },
+    {
+      // Poisoned path in model_label -> stripped by allowlist
+      series_key: 'bad-path-model',
+      model_label: 'C:\\Users\\Alice\\model',
+      multiplier: 2,
+      samples: 10,
+    },
+    {
+      // Out-of-bounds multiplier (>20) -> stripped
+      series_key: 'too-high-mult',
+      model_label: 'Too High',
+      multiplier: 25,
+      samples: 10,
+    },
+    {
+      // Samples < 5 -> stripped
+      series_key: 'too-few-samples',
+      model_label: 'Too Few',
+      multiplier: 2,
+      samples: 4,
+    },
+    {
+      // Non-integer samples -> stripped
+      series_key: 'float-samples',
+      model_label: 'Float Samples',
+      multiplier: 2,
+      samples: 10.5,
+    },
+  ];
+  for (let i = 1; i <= 35; i += 1) {
+    rawMultipliers.push({
+      series_key: `zz-model-${String(i).padStart(2, '0')}`,
+      model_label: `ZZ Model ${i}`,
+      multiplier: 1.5,
+      samples: 10 + i,
+    });
+  }
+
+  const payload = buildIngestPayload({
+    device: {
+      device_id: 'win-mult-test',
+      device_label: 'Win-Test',
+      os: 'win32',
+      is_ephemeral: false,
+      account_mode: 'verified_account',
+      collector_version: '1.3.1',
+      usage_monitor_version: '1.6.2',
+      sync_status: 'ok',
+      sync_note: null,
+    },
+    syncWindow: {
+      from_bucket_ms: DEFAULT_TRACKING_START_MS,
+      to_bucket_ms: DEFAULT_TRACKING_START_MS + 3600000,
+    },
+    hourly,
+    quotaSnapshot: {
+      observed_at_ms: DEFAULT_TRACKING_START_MS + 60000,
+      is_stale: false,
+      tier: { tier_id: 'ultra_20x', tier_name: 'Ultra 20x', tier_multiplier: 20, plan_name: 'Google AI Ultra' },
+      pools: [
+        {
+          pool_key: 'gemini',
+          remaining_5h_pct: 90,
+          reset_5h_ms: DEFAULT_TRACKING_START_MS + 3600000,
+          remaining_weekly_pct: 80,
+          reset_weekly_ms: DEFAULT_TRACKING_START_MS + 86400000,
+          recent_points: [],
+          rate_estimate: {
+            eq_full_5h_usd: null,
+            eq_full_weekly_usd: null,
+            model_multipliers: rawMultipliers,
+          },
+        },
+      ],
+    },
+    sentAtMs: DEFAULT_TRACKING_START_MS + 60000,
+  });
+
+  // Hourly model cost MUST remain unmultiplied 1x API list cost ($14.00, NOT $42.00)
+  assert.equal(payload.hourly[0].models[0].cost_usd, 14);
+  assert.equal(payload.hourly[0].totals.cost_usd, 14);
+
+  // rate_estimate preserved when eq_full_* are null but model_multipliers is non-empty, capped at 32
+  const re = payload.quota_snapshot.pools[0].rate_estimate;
+  assert.ok(re);
+  assert.equal(re.eq_full_5h_usd, null);
+  assert.equal(re.eq_full_weekly_usd, null);
+  assert.equal(re.model_multipliers.length, 32);
+  assert.deepEqual(re.model_multipliers[0], {
+    series_key: 'gemini-4-carbon',
+    model_label: 'Gemini 4 Carbon',
+    multiplier: 3,
+    samples: 40,
+  });
+  assert.equal(assertNoPiiLeak(payload, { forbiddenEmails: ['leak@gmail.com'] }), true);
+
+  // Direct injection into payload.quota_snapshot.pools[0].rate_estimate.model_multipliers MUST be blocked by assertNoPiiLeak
+  const emailInjected = structuredClone(payload);
+  emailInjected.quota_snapshot.pools[0].rate_estimate.model_multipliers[0].model_label = 'secret@gmail.com';
+  assert.throws(
+    () => assertNoPiiLeak(emailInjected, { forbiddenEmails: ['secret@gmail.com'] }),
+    { code: 'PII_VIOLATION' }
+  );
+
+  const pathInjected = structuredClone(payload);
+  pathInjected.quota_snapshot.pools[0].rate_estimate.model_multipliers[0].model_label = 'C:\\Users\\Admin\\secret';
+  assert.throws(() => assertNoPiiLeak(pathInjected), { code: 'PII_VIOLATION' });
+
+  const keyInjected = structuredClone(payload);
+  keyInjected.quota_snapshot.pools[0].rate_estimate.model_multipliers[0].email = 'user@example.com';
+  assert.throws(() => assertNoPiiLeak(keyInjected), { code: 'PII_VIOLATION' });
+});

@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { normalizeEmail, QUOTA_STALE_MS } from './config.mjs';
+import { resolveModelSeriesKey } from './pricing.mjs';
+
+export { resolveModelSeriesKey };
 
 const DAY_MS = 86400000;
 const MAX_BILLING_DURATION_SEC = 600;
@@ -11,7 +14,15 @@ const MAX_RECENT_POINTS = 48;
 const MIN_RATE_ESTIMATE_USD = 1;
 const MAX_RATE_ESTIMATE_USD = 1000000;
 const MIN_CALIBRATED_SAMPLES = 5;
+const MAX_MODEL_MULTIPLIER_SAMPLES = 10000000;
+const MIN_MODEL_MULTIPLIER = 0.1;
+const MAX_MODEL_MULTIPLIER = 20;
+const BASELINE_MULTIPLIER_TOLERANCE = 0.05;
+const MAX_MODEL_MULTIPLIERS = 32;
 const SAFE_RATE_SOURCE_REGEX = /^[a-z0-9_-]{1,32}$/;
+const SAFE_SERIES_KEY_REGEX = /^[a-z0-9][a-z0-9-]{1,63}$/;
+const SAFE_MODEL_LABEL_CHARS_REGEX = /^[A-Za-z0-9 ._()&-]+$/;
+const SAFE_MODEL_LABEL_REGEX = /^[A-Za-z0-9 ._()&-]{1,64}$/;
 
 export const STEP_FLAGS = {
   COMPACTION: 1,
@@ -495,46 +506,174 @@ function sanitizeRateSource(value) {
   return SAFE_RATE_SOURCE_REGEX.test(normalized) ? normalized : null;
 }
 
+function parseRawFiniteMultiplier(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return null;
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < MIN_MODEL_MULTIPLIER || n > MAX_MODEL_MULTIPLIER) {
+    return null;
+  }
+  return n;
+}
+
+function sanitizeModelLabel(value) {
+  if (typeof value !== 'string') return null;
+  const collapsed = value.trim().replace(/\s+/g, ' ');
+  if (!collapsed || !SAFE_MODEL_LABEL_CHARS_REGEX.test(collapsed)) return null;
+  const clipped = collapsed.slice(0, 64).trim();
+  return SAFE_MODEL_LABEL_REGEX.test(clipped) ? clipped : null;
+}
+
 export function normalizeRateEstimate(rawRe) {
   if (!rawRe || typeof rawRe !== 'object' || Array.isArray(rawRe)) return null;
 
-  const rawSource5h = sanitizeRateSource(rawRe.source5h);
-  const rawSourceWeekly = sanitizeRateSource(rawRe.sourceWeekly);
-  const rawSamples5h = nonNegInt(rawRe.samples5h);
-  const rawSamplesWeekly = nonNegInt(rawRe.samplesWeekly);
+  // Backward compatibility: legacy snapshots without a `models` field keep top-level extraction
+  if (rawRe.models === undefined) {
+    const rawSource5h = sanitizeRateSource(rawRe.source5h);
+    const rawSourceWeekly = sanitizeRateSource(rawRe.sourceWeekly);
+    const rawSamples5h = nonNegInt(rawRe.samples5h);
+    const rawSamplesWeekly = nonNegInt(rawRe.samplesWeekly);
 
-  const rawEq5h = parseBoundedPositiveNumber(
-    rawRe.eqFull5hUsd,
-    MIN_RATE_ESTIMATE_USD,
-    MAX_RATE_ESTIMATE_USD,
-    4
-  );
-  const rawEqWeekly = parseBoundedPositiveNumber(
-    rawRe.eqFullWeeklyUsd,
-    MIN_RATE_ESTIMATE_USD,
-    MAX_RATE_ESTIMATE_USD,
-    4
-  );
+    const rawEq5h = parseBoundedPositiveNumber(
+      rawRe.eqFull5hUsd,
+      MIN_RATE_ESTIMATE_USD,
+      MAX_RATE_ESTIMATE_USD,
+      4
+    );
+    const rawEqWeekly = parseBoundedPositiveNumber(
+      rawRe.eqFullWeeklyUsd,
+      MIN_RATE_ESTIMATE_USD,
+      MAX_RATE_ESTIMATE_USD,
+      4
+    );
 
-  const has5h =
-    rawEq5h !== null &&
-    (rawSource5h === 'calibrated' || rawSamples5h >= MIN_CALIBRATED_SAMPLES);
-  const hasWeekly =
-    rawEqWeekly !== null &&
-    (rawSourceWeekly === 'calibrated' || rawSamplesWeekly >= MIN_CALIBRATED_SAMPLES);
+    const has5h =
+      rawEq5h !== null &&
+      (rawSource5h === 'calibrated' || rawSamples5h >= MIN_CALIBRATED_SAMPLES);
+    const hasWeekly =
+      rawEqWeekly !== null &&
+      (rawSourceWeekly === 'calibrated' || rawSamplesWeekly >= MIN_CALIBRATED_SAMPLES);
 
-  if (!has5h && !hasWeekly) return null;
+    if (!has5h && !hasWeekly) return null;
 
-  return {
-    eq_full_5h_usd: has5h ? rawEq5h : null,
-    eq_full_weekly_usd: hasWeekly ? rawEqWeekly : null,
-    rate_5h_pct_per_usd: has5h ? parsePositiveRate(rawRe.rate5hPctPerUsd, 6) : null,
-    rate_weekly_pct_per_usd: hasWeekly ? parsePositiveRate(rawRe.rateWeeklyPctPerUsd, 6) : null,
-    samples_5h: has5h ? rawSamples5h : null,
-    samples_weekly: hasWeekly ? rawSamplesWeekly : null,
-    source_5h: has5h ? rawSource5h : null,
-    source_weekly: hasWeekly ? rawSourceWeekly : null,
+    return {
+      eq_full_5h_usd: has5h ? rawEq5h : null,
+      eq_full_weekly_usd: hasWeekly ? rawEqWeekly : null,
+      rate_5h_pct_per_usd: has5h ? parsePositiveRate(rawRe.rate5hPctPerUsd, 6) : null,
+      rate_weekly_pct_per_usd: hasWeekly ? parsePositiveRate(rawRe.rateWeeklyPctPerUsd, 6) : null,
+      samples_5h: has5h ? rawSamples5h : null,
+      samples_weekly: hasWeekly ? rawSamplesWeekly : null,
+      source_5h: has5h ? rawSource5h : null,
+      source_weekly: hasWeekly ? rawSourceWeekly : null,
+    };
+  }
+
+  // Modern snapshots with `models`: never trust top-level eqFull*Usd (which fluctuates with last-used model)
+  if (!Array.isArray(rawRe.models) || rawRe.models.length === 0) {
+    return null;
+  }
+
+  // (a) Extract per-model multipliers only when >= 2 rows carry a valid finite multiplier in [0.1, 20]
+  const validMultiplierRows = [];
+  for (const m of rawRe.models) {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+    const rawMult = parseRawFiniteMultiplier(m.multiplier);
+    if (rawMult === null) continue;
+    const rawModelName = m.model ?? m.modelLabel ?? m.label ?? m.modelName ?? m.modelId;
+    const modelLabel = sanitizeModelLabel(rawModelName);
+    if (!modelLabel) continue;
+    const seriesKey = resolveModelSeriesKey(modelLabel);
+    if (!SAFE_SERIES_KEY_REGEX.test(seriesKey)) continue;
+    validMultiplierRows.push({
+      row: m,
+      rawMult,
+      seriesKey,
+      modelLabel,
+    });
+  }
+
+  let modelMultipliers = [];
+  if (validMultiplierRows.length >= 2) {
+    const bySeries = new Map();
+    for (const entry of validMultiplierRows) {
+      const samples = nonNegInt(entry.row.samples);
+      if (samples < MIN_CALIBRATED_SAMPLES || samples > MAX_MODEL_MULTIPLIER_SAMPLES) continue;
+      const multiplier = Math.round(entry.rawMult * 100) / 100;
+      const prev = bySeries.get(entry.seriesKey);
+      if (!prev || samples > prev.samples) {
+        bySeries.set(entry.seriesKey, {
+          series_key: entry.seriesKey,
+          model_label: entry.modelLabel,
+          multiplier,
+          samples,
+        });
+      }
+    }
+    modelMultipliers = Array.from(bySeries.values())
+      .sort((a, b) => (a.series_key < b.series_key ? -1 : a.series_key > b.series_key ? 1 : 0))
+      .slice(0, MAX_MODEL_MULTIPLIERS);
+  }
+
+  // (b) Pool-level 1x baseline eq_full_5h_usd / eq_full_weekly_usd:
+  // only from rows with |multiplier - 1| <= 0.05 and samples >= 5 (pick highest samples per window)
+  let best5h = null;
+  let bestWeekly = null;
+  for (const m of rawRe.models) {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+    const rawMult = parseRawFiniteMultiplier(m.multiplier);
+    if (rawMult === null || Math.abs(rawMult - 1) > BASELINE_MULTIPLIER_TOLERANCE) continue;
+    const samples = nonNegInt(m.samples);
+    if (samples < MIN_CALIBRATED_SAMPLES) continue;
+
+    const eq5h = parseBoundedPositiveNumber(
+      m.eqFull5hUsd,
+      MIN_RATE_ESTIMATE_USD,
+      MAX_RATE_ESTIMATE_USD,
+      4
+    );
+    if (eq5h !== null && (!best5h || samples > best5h.samples)) {
+      best5h = {
+        eqUsd: eq5h,
+        samples,
+        rate: parsePositiveRate(m.rate5hPctPerUsd, 6) ?? parsePositiveRate(100 / eq5h, 6),
+      };
+    }
+
+    const eqWeekly = parseBoundedPositiveNumber(
+      m.eqFullWeeklyUsd,
+      MIN_RATE_ESTIMATE_USD,
+      MAX_RATE_ESTIMATE_USD,
+      4
+    );
+    if (eqWeekly !== null && (!bestWeekly || samples > bestWeekly.samples)) {
+      bestWeekly = {
+        eqUsd: eqWeekly,
+        samples,
+        rate: parsePositiveRate(m.rateWeeklyPctPerUsd, 6) ?? parsePositiveRate(100 / eqWeekly, 6),
+      };
+    }
+  }
+
+  const has5h = best5h !== null;
+  const hasWeekly = bestWeekly !== null;
+
+  if (!has5h && !hasWeekly && modelMultipliers.length === 0) return null;
+
+  const result = {
+    eq_full_5h_usd: has5h ? best5h.eqUsd : null,
+    eq_full_weekly_usd: hasWeekly ? bestWeekly.eqUsd : null,
+    rate_5h_pct_per_usd: has5h ? best5h.rate : null,
+    rate_weekly_pct_per_usd: hasWeekly ? bestWeekly.rate : null,
+    samples_5h: has5h ? best5h.samples : null,
+    samples_weekly: hasWeekly ? bestWeekly.samples : null,
+    source_5h: has5h ? 'calibrated' : null,
+    source_weekly: hasWeekly ? 'calibrated' : null,
   };
+  if (modelMultipliers.length > 0) {
+    result.model_multipliers = modelMultipliers;
+  }
+  return result;
 }
 
 export function extractCliStatusRateEstimates({

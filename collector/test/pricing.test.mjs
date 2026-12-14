@@ -8,6 +8,7 @@ import {
   createPricingCatalogFromObject,
   loadPricingCatalog,
   priceStep,
+  resolveModelSeriesKey,
 } from '../lib/pricing.mjs';
 
 test('loadPricingCatalog prefers fresher remote_pricing_cache.json over pricing-catalog.json', () => {
@@ -242,4 +243,39 @@ test('priceStep resolves -tiered-<effort> and unknown effort suffixes via fallba
   );
   assert.equal(mFuture.priced, true);
   assert.equal(mFuture.modelId, 'gemini-4-future');
+});
+
+test('resolveModelSeriesKey normalizes human labels, model IDs, aliases, and effort suffixes consistently', () => {
+  const cases = [
+    ['Gemini 4 Carbon', 'gemini-4-carbon'],
+    ['Gemini 4 Carbon (High)', 'gemini-4-carbon'],
+    ['Gemini 4 Carbon (Extra Low)', 'gemini-4-carbon'],
+    ['gemini-4-carbon-high', 'gemini-4-carbon'],
+    ['gemini-4-carbon-medium', 'gemini-4-carbon'],
+    ['gemini-4-carbon-extra-low', 'gemini-4-carbon'],
+    ['Gemini 4 Neon', 'gemini-4-neon'],
+    ['gemini-4-neon-worker-agy', 'gemini-4-neon'],
+    ['gemini-4-hydrogen-tiered-high', 'gemini-4-hydrogen'],
+    ['Claude Opus 5.5', 'claude-opus-5-5'],
+    ['claude-opus-5-5-high', 'claude-opus-5-5'],
+    ['Claude Sonnet 5.5 (Thinking)', 'claude-sonnet-5-5'],
+    ['Orchestrator (Carbon)', 'orchestrator-carbon'],
+    ['Orchestrator (Carbon) (High)', 'orchestrator-carbon'],
+    ['gemini-pro-orchestrator', 'orchestrator-carbon'],
+    ['gemini-pro-orchestrator-neon', 'orchestrator-neon'],
+    ['gemini-pro-orchestrator-argon', 'orchestrator-argon'],
+    // Guard: do not strip suffix if remaining length < 3
+    ['ab-high', 'ab-high'],
+    ['', ''],
+    [null, ''],
+    [undefined, ''],
+  ];
+
+  for (const [input, expected] of cases) {
+    assert.equal(
+      resolveModelSeriesKey(input),
+      expected,
+      `resolveModelSeriesKey(${JSON.stringify(input)}) should equal ${JSON.stringify(expected)}`
+    );
+  }
 });

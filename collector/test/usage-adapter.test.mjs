@@ -132,6 +132,10 @@ test('extractSqliteUsage filters multi-accounts, handles steps[19] switch, skips
       ],
     });
 
+    const beforeTmpSet = new Set(
+      fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('agy-family-db-'))
+    );
+
     const result = extractSqliteUsage({
       dbPath,
       allowedAccounts: ['family.one@gmail.com'],
@@ -151,11 +155,10 @@ test('extractSqliteUsage filters multi-accounts, handles steps[19] switch, skips
     assert.equal(result.steps[2].billingMs, tBase + 5000 + 600000);
     assert.equal(result.steps[2].inputTokens, 300);
 
-    // Ensure snapshot temp directories were cleaned up
+    // Ensure snapshot temp directories created by this test were cleaned up
     const leftoverTmp = fs
       .readdirSync(os.tmpdir())
-      .filter((name) => name.startsWith('agy-family-db-'));
-    // Note: another parallel test might not exist here since tests run sequentially per file, check no files left
+      .filter((name) => name.startsWith('agy-family-db-') && !beforeTmpSet.has(name));
     assert.equal(leftoverTmp.length, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -349,7 +352,7 @@ function makeCliStatusSnapshotFixture(nowMs, overrides = {}) {
             samplesWeekly: 36,
             source5h: 'calibrated',
             sourceWeekly: 'calibrated',
-            models: [{ model: 'Gemini 4 Neon', eqFull5hUsd: 600, email: 'leak@gmail.com' }],
+            email: 'leak@gmail.com',
           },
         },
         {
@@ -365,7 +368,6 @@ function makeCliStatusSnapshotFixture(nowMs, overrides = {}) {
             samplesWeekly: 57,
             source5h: 'calibrated',
             sourceWeekly: 'calibrated',
-            models: [{ model: 'Claude Opus 5.5', eqFullWeeklyUsd: 49.1 }],
           },
         },
       ],
@@ -852,4 +854,232 @@ test('extractSqliteUsage learns modelKey -> responseModel for compaction steps w
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('normalizeRateEstimate & extractQuotaSnapshot extract multi-model multipliers (Carbon=3, Neon=1) and lock pool capacity to 1x Neon ($600/$2400) ignoring top-level $200/$800', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-multi-model-re-'));
+  try {
+    const nowMs = Date.parse('2026-12-14T12:00:00Z');
+    const historyPath = path.join(tmpDir, 'account_quota_history.json');
+    const cliStatusPath = path.join(tmpDir, 'cli-status-snapshot.json');
+
+    fs.writeFileSync(
+      historyPath,
+      JSON.stringify(
+        makeQuotaHistoryFixture(nowMs, {
+          familyUpdatedAtMs: nowMs - 20000,
+          personalUpdatedAtMs: nowMs - 3600000,
+        })
+      )
+    );
+
+    fs.writeFileSync(
+      cliStatusPath,
+      JSON.stringify(
+        makeCliStatusSnapshotFixture(nowMs, {
+          pools: [
+            {
+              poolKey: 'Gemini',
+              poolLabel: 'Gemini',
+              family: 'Gemini',
+              remainingPct: 98.9,
+              weeklyRemainingPct: 84.4,
+              rateEstimate: {
+                // Top-level jumped to Carbon's $200/$800 because Carbon was used last!
+                eqFull5hUsd: 200,
+                eqFullWeeklyUsd: 800,
+                rate5hPctPerUsd: 0.5,
+                rateWeeklyPctPerUsd: 0.125,
+                samples5h: 40,
+                samplesWeekly: 40,
+                source5h: 'calibrated',
+                sourceWeekly: 'calibrated',
+                models: [
+                  {
+                    model: 'Gemini 4 Carbon (High)',
+                    multiplier: 3,
+                    samples: 40,
+                    eqFull5hUsd: 200,
+                    eqFullWeeklyUsd: 800,
+                    email: 'leak@gmail.com',
+                  },
+                  {
+                    model: 'Gemini 4 Carbon',
+                    multiplier: 3.04,
+                    samples: 12,
+                    eqFull5hUsd: 197,
+                    eqFullWeeklyUsd: 789,
+                  },
+                  {
+                    model: 'Gemini 4 Neon',
+                    multiplier: 1,
+                    samples: 36,
+                    eqFull5hUsd: 600,
+                    eqFullWeeklyUsd: 2400,
+                    rate5hPctPerUsd: 0.1667,
+                    rateWeeklyPctPerUsd: 0.0417,
+                  },
+                  {
+                    model: 'Gemini 4 Hydrogen',
+                    multiplier: 1.03,
+                    samples: 10,
+                    eqFull5hUsd: 580,
+                    eqFullWeeklyUsd: 2300,
+                  },
+                  {
+                    // Insufficient samples (< 5): omitted from model_multipliers & 1x capacity
+                    model: 'Orchestrator (Carbon)',
+                    multiplier: 2.5,
+                    samples: 3,
+                    eqFull5hUsd: 240,
+                    eqFullWeeklyUsd: 960,
+                  },
+                ],
+              },
+            },
+          ],
+        })
+      )
+    );
+
+    const extracted = extractQuotaSnapshot({
+      quotaHistoryPath: historyPath,
+      allowedAccounts: ['family.ultra@gmail.com'],
+      nowMs,
+    });
+
+    const gemini = extracted.snapshot.pools.find((p) => p.pool_key === 'gemini');
+    assert.ok(gemini?.rate_estimate, 'Expected gemini rate_estimate to be attached');
+    // Pool capacity MUST lock onto Neon (1x, highest samples=36) -> $600/$2400, NOT top-level $200/$800!
+    assert.equal(gemini.rate_estimate.eq_full_5h_usd, 600);
+    assert.equal(gemini.rate_estimate.eq_full_weekly_usd, 2400);
+    assert.equal(gemini.rate_estimate.samples_5h, 36);
+    assert.equal(gemini.rate_estimate.samples_weekly, 36);
+    assert.equal(gemini.rate_estimate.source_5h, 'calibrated');
+    assert.equal(gemini.rate_estimate.source_weekly, 'calibrated');
+    assert.equal('models' in gemini.rate_estimate, false);
+
+    // model_multipliers deduplicates same series_key keeping highest samples (Carbon 40 > 12), sorted by series_key
+    assert.deepEqual(gemini.rate_estimate.model_multipliers, [
+      {
+        series_key: 'gemini-4-carbon',
+        model_label: 'Gemini 4 Carbon (High)',
+        multiplier: 3,
+        samples: 40,
+      },
+      {
+        series_key: 'gemini-4-hydrogen',
+        model_label: 'Gemini 4 Hydrogen',
+        multiplier: 1.03,
+        samples: 10,
+      },
+      {
+        series_key: 'gemini-4-neon',
+        model_label: 'Gemini 4 Neon',
+        multiplier: 1,
+        samples: 36,
+      },
+    ]);
+
+    const payload = buildIngestPayload({
+      device: {
+        device_id: 'win-multi01',
+        device_label: 'Win-Multi',
+        os: 'win32',
+        is_ephemeral: false,
+        account_mode: 'verified_account',
+        collector_version: '1.3.1',
+        usage_monitor_version: '1.6.2',
+        sync_status: 'ok',
+        sync_note: null,
+      },
+      syncWindow: { from_bucket_ms: nowMs - 3600000, to_bucket_ms: nowMs },
+      hourly: [],
+      quotaSnapshot: extracted.snapshot,
+      sentAtMs: nowMs,
+    });
+
+    assert.deepEqual(
+      payload.quota_snapshot.pools[0].rate_estimate.model_multipliers,
+      gemini.rate_estimate.model_multipliers
+    );
+    assert.equal(
+      assertNoPiiLeak(payload, {
+        forbiddenEmails: ['family.ultra@gmail.com', 'personal.pro@gmail.com', 'leak@gmail.com'],
+      }),
+      true
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('normalizeRateEstimate suppresses both model_multipliers and top-level $200/$800 on single-model Carbon machine (multiplier: null)', () => {
+  const singleModelCarbon = normalizeRateEstimate({
+    eqFull5hUsd: 200,
+    eqFullWeeklyUsd: 800,
+    rate5hPctPerUsd: 0.5,
+    rateWeeklyPctPerUsd: 0.125,
+    samples5h: 40,
+    samplesWeekly: 40,
+    source5h: 'calibrated',
+    sourceWeekly: 'calibrated',
+    models: [
+      {
+        model: 'Gemini 4 Carbon',
+        multiplier: null,
+        samples: 40,
+        eqFull5hUsd: 200,
+        eqFullWeeklyUsd: 800,
+      },
+    ],
+  });
+  assert.equal(singleModelCarbon, null);
+
+  // Boolean multiplier=true must NOT be coerced to 1x!
+  const boolMultiplier = normalizeRateEstimate({
+    eqFull5hUsd: 200,
+    eqFullWeeklyUsd: 800,
+    samples5h: 40,
+    samplesWeekly: 40,
+    source5h: 'calibrated',
+    sourceWeekly: 'calibrated',
+    models: [
+      { model: 'Gemini 4 Carbon', multiplier: true, samples: 40, eqFull5hUsd: 200, eqFullWeeklyUsd: 800 },
+      { model: 'Gemini 4 Neon', multiplier: '', samples: 40, eqFull5hUsd: 600, eqFullWeeklyUsd: 2400 },
+    ],
+  });
+  assert.equal(boolMultiplier, null);
+
+  // Multi-model where >=2 models have valid multiplier, but 1x row has <5 samples -> emits multipliers ONLY (eq_full_* = null)
+  const multipliersOnly = normalizeRateEstimate({
+    eqFull5hUsd: 200,
+    eqFullWeeklyUsd: 800,
+    samples5h: 40,
+    samplesWeekly: 40,
+    source5h: 'calibrated',
+    sourceWeekly: 'calibrated',
+    models: [
+      { model: 'Gemini 4 Carbon', multiplier: 3, samples: 40, eqFull5hUsd: 200, eqFullWeeklyUsd: 800 },
+      { model: 'Gemini 4 Neon', multiplier: 1, samples: 2, eqFull5hUsd: 600, eqFullWeeklyUsd: 2400 },
+    ],
+  });
+  assert.deepEqual(multipliersOnly, {
+    eq_full_5h_usd: null,
+    eq_full_weekly_usd: null,
+    rate_5h_pct_per_usd: null,
+    rate_weekly_pct_per_usd: null,
+    samples_5h: null,
+    samples_weekly: null,
+    source_5h: null,
+    source_weekly: null,
+    model_multipliers: [
+      {
+        series_key: 'gemini-4-carbon',
+        model_label: 'Gemini 4 Carbon',
+        multiplier: 3,
+        samples: 40,
+      },
+    ],
+  });
 });

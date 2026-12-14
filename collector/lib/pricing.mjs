@@ -5,6 +5,49 @@ const GEMINI_FALLBACK_RE =
 const CLAUDE_GPT_FALLBACK_RE =
   /claude|opus|sonnet|haiku|gpt|(^|[^a-z])o[134]-|openai|anthropic/i;
 
+const TRAILING_MODE_PAREN_RE =
+  /\s*\((?:extra[\s-]*low|xhigh|high|medium|low|minimal|max|thinking|preview|fast)\)\s*$/i;
+const MODEL_SERIES_ALIASES = new Map([
+  ['gemini-pro-orchestrator', 'orchestrator-carbon'],
+  ['gemini-pro-orchestrator-neon', 'orchestrator-neon'],
+  ['gemini-pro-orchestrator-argon', 'orchestrator-argon'],
+]);
+const SERIES_SUFFIX_RE =
+  /-(?:extra-low|tiered|xhigh|high|medium|low|minimal|max|thinking|preview|worker-agy)$/;
+
+export function resolveModelSeriesKey(rawModelOrLabel) {
+  if (rawModelOrLabel === null || rawModelOrLabel === undefined) return '';
+  let s = String(rawModelOrLabel).trim();
+  if (!s) return '';
+
+  // (a) Strip trailing thinking/mode parenthetical suffix only (preserve "(Carbon)" in "Orchestrator (Carbon)")
+  while (TRAILING_MODE_PAREN_RE.test(s)) {
+    s = s.replace(TRAILING_MODE_PAREN_RE, '').trim();
+  }
+
+  // (b) Lowercase and replace non-[a-z0-9] runs (spaces, '.', '_', '(', ')', etc.) with single '-', trim '-'
+  s = s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!s) return '';
+
+  // (c) Historical alias normalization
+  const aliased = MODEL_SERIES_ALIASES.get(s);
+  if (aliased) {
+    s = aliased;
+  }
+
+  // (d) Iteratively strip trailing tier/mode suffixes when remaining length >= 3
+  while (SERIES_SUFFIX_RE.test(s)) {
+    const stripped = s.replace(SERIES_SUFFIX_RE, '');
+    if (stripped.length < 3) break;
+    s = stripped;
+  }
+
+  return s;
+}
+
 function readCatalogFile(filePath, sourceLabel) {
   if (!filePath || !fs.existsSync(filePath)) return null;
   try {

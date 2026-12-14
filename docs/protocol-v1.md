@@ -842,14 +842,34 @@ Let `prevUsed = 100 - prev.remaining_weekly_pct`, `newUsed = 100 - incoming.rema
     "samples_5h": 46,
     "samples_weekly": 36,
     "source_5h": "calibrated",
-    "source_weekly": "calibrated"
+    "source_weekly": "calibrated",
+    "model_multipliers": [
+      {
+        "series_key": "gemini-4-carbon",
+        "model_label": "Gemini 4 Carbon",
+        "multiplier": 3,
+        "samples": 40
+      },
+      {
+        "series_key": "gemini-4-neon",
+        "model_label": "Gemini 4 Neon",
+        "multiplier": 1,
+        "samples": 36
+      }
+    ]
   }
   ```
-- Validation: `eq_full_5h_usd` and `eq_full_weekly_usd` must be finite numbers in `[1, 1000000]`. Missing or invalid fields are silently ignored without rejecting ingest.
+- Validation:
+  - `eq_full_5h_usd` and `eq_full_weekly_usd` must be finite numbers in `[1, 1000000]` (optional when `model_multipliers` is non-empty). Missing or invalid fields are silently ignored without rejecting ingest.
+  - `model_multipliers` (optional, max 32 entries): each entry requires `series_key` (`/^[a-z0-9][a-z0-9-]{1,63}$/`), `model_label` (`/^[A-Za-z0-9 ._()&-]{1,64}$/`), `multiplier` finite in `[0.1, 20]` (rounded to 2 decimals), and `samples` integer in `[5, 10000000]`.
+  - **Collector extraction rule (`cli-status-snapshot.json`)**:
+    - When `rateEstimate.models` is an array, the collector NEVER falls back to top-level `eqFull5hUsd / eqFullWeeklyUsd` (which fluctuates with the last-used model, e.g. jumping from `$600/$2400` to `$200/$800` on a `3×` model). Instead, pool-level `eq_full_5h_usd` / `eq_full_weekly_usd` are taken exclusively from `1×` baseline rows (`|multiplier - 1| <= 0.05` and `samples >= 5`, choosing the highest-`samples` row per window). Single-model machines with no `1×` row emit `eq_full_5h_usd: null, eq_full_weekly_usd: null`. Legacy snapshots where `rateEstimate.models === undefined` preserve top-level extraction.
+    - `model_multipliers` is populated only when `rateEstimate.models` contains at least **2** valid finite `multiplier` entries (proving cross-model reference exists on that machine), filtered to `samples >= 5`, deduplicated by `series_key` (highest `samples` wins), and sorted ascending by `series_key`.
 - Persistence: when `quota_snapshot.is_stale === false` and `observed_at_ms >= existing.auto_observed_at_ms`:
   - Updates `auto_eq_full_5h_usd` if `eq_full_5h_usd` is valid AND (`source_5h === "calibrated"` OR `samples_5h >= 5`).
   - Updates `auto_eq_full_weekly_usd` if `eq_full_weekly_usd` is valid AND (`source_weekly === "calibrated"` OR `samples_weekly >= 5`).
   - Never overwrites manual `override_eq_full_*_usd` values.
+  - Upserts `model_multipliers` per `(pool_key, series_key, member_id, device_id)` into `device_model_multipliers` and recomputes cross-device median into `model_quota_weights` without overwriting `override_multiplier` (see Section 8).
 
 ### 6.4 Dashboard Summary v1.1 Additions (`GET /api/v1/dashboard/summary`)
 - **`meta`** adds:
@@ -1037,3 +1057,81 @@ Updates group runtime settings (`tracking_start_ms` positive integer ms, `pool_m
   - `GET /api/v1/health` (public, consumed by `scripts/update-windows.ps1` and `scripts/update-unix.sh`)
   - `GET /api/v1/dashboard/summary` under `meta` (consumed by Dashboard `renderDevicesPanel` to display `⬆️ 有新版 vX.Y.Z` on devices whose `collector_version < latest_collector_version`)
   - `GET /api/v1/admin/overview` & `PUT /api/v1/admin/settings` under `settings` (admin-only editable)
+
+---
+
+## 8. v1.4 Model Quota Multipliers, Cycle Weight Snapshots & Admin Model Weights API
+
+> **Migration**: [`backends/cloudflare-worker/migrations/003_model_quota_weights.sql`](../backends/cloudflare-worker/migrations/003_model_quota_weights.sql) (`schema_version` remains `1`; fully backward-compatible with v1.3.x collectors that omit `model_multipliers`).  
+> **Accounting Invariant**: Collector `hourly[].models[].cost_usd` and D1 `device_hourly_models.cost_usd` **ALWAYS** store unmultiplied `1×` raw API list cost. Quota-equivalent weighting (`quota_cost_usd = cost_usd * effective_multiplier`) is applied dynamically at dashboard query time.
+
+### 8.1 Canonical Model Series Key (`resolveModelSeriesKey`)
+Shared identically by Collector (`collector/lib/pricing.mjs`) and Worker (`backends/cloudflare-worker/src/utils.js`) to align human labels (e.g. `"Gemini 4 Carbon (High)"`, `"Claude Opus 5.5"`, `"Orchestrator (Carbon)"`) and canonical `model_id` strings (e.g. `"gemini-4-carbon-high"`, `"claude-opus-5-5-high"`, `"gemini-4-hydrogen-tiered-high"`, `"gemini-pro-orchestrator"`):
+1. Trim whitespace and iteratively strip trailing thinking/mode parenthetical suffixes matching `/\s*\((?:extra[\s-]*low|xhigh|high|medium|low|minimal|max|thinking|preview|fast)\)\s*$/i` (preserving model variant tags such as `(Carbon)` in `"Orchestrator (Carbon)"`).
+2. Lowercase, replace runs of non-`[a-z0-9]` characters (spaces, `.`, `_`, `(`, `)`) with a single `-`, and trim leading/trailing `-`.
+3. Normalize historical aliases:
+   - `gemini-pro-orchestrator` -> `orchestrator-carbon`
+   - `gemini-pro-orchestrator-neon` -> `orchestrator-neon`
+   - `gemini-pro-orchestrator-argon` -> `orchestrator-argon`
+4. Iteratively strip trailing tier/effort suffixes matching `/-(?:extra-low|tiered|xhigh|high|medium|low|minimal|max|thinking|preview|worker-agy)$/` only while the remaining string length is `>= 3`.
+
+### 8.2 Schema & Cross-Device Median Aggregation
+1. `device_model_multipliers (pool_key, series_key, member_id, device_id, model_label, multiplier, samples, observed_at_ms, updated_at)` — stores per-device observations (monotonic by `observed_at_ms`).
+2. `model_quota_weights (pool_key, series_key, model_label, auto_multiplier, auto_samples, auto_device_count, auto_observed_at_ms, override_multiplier, updated_at)` — stores the cross-device mathematical median across observations from the last 7 days (falling back to all stored devices for a series if none reported in the last 7 days), plus optional admin `override_multiplier` (`[0.1, 20]`). Effective multiplier precedence: `override_multiplier ?? auto_multiplier ?? 1.0` (`source: "manual_override" | "calibrated" | "default"`).
+3. `quota_cycles.weights_snapshot_json` (`TEXT`, nullable) — frozen archival weight snapshot:
+   - Whenever a cycle closes (automatic `scheduled_reset`, `bonus_early_reset`, or manual `POST /api/v1/cycles/reset`), the Worker writes a JSON map `{ "<series_key>": <effective_multiplier>, ... }` for that pool into `weights_snapshot_json` on the closed cycle row.
+   - `POST /api/v1/cycles/undo` clears both `cycle_end_ms = NULL` and `weights_snapshot_json = NULL` when reopening the prior cycle.
+   - When querying a closed historical cycle (`cycle_id`), the dashboard strictly applies `weights_snapshot_json` (defaulting unlisted series to `1.0`) so future multiplier changes never rewrite historical cycle accounting. Legacy closed cycles with `weights_snapshot_json IS NULL` fall back to current `model_quota_weights`.
+
+### 8.3 Dashboard Summary Additions (`GET /api/v1/dashboard/summary`)
+- `kpis` / `totals`: preserves `1×` `cost_usd` and adds `quota_cost_usd`.
+- `models[]`: preserves `1×` `cost_usd` and adds `series_key`, `quota_multiplier`, `quota_cost_usd`.
+- `quota_allocation.pools[]`:
+  - All allocation metrics (`attributed_used_pct`, `unattributed_used_pct`, member `used_pool_pct`, `used_of_allowance_pct`, `remaining_pool_pct`, `remaining_usd`, `over_quota_pool_pct`, `status`) use quota-equivalent `quota_cost_usd`.
+  - Each member entry includes `used_cost_usd` (quota-equivalent USD, aligned with `allowance_usd` / `remaining_usd`), `used_quota_usd` (explicit quota-equivalent USD), and `raw_api_cost_usd` (`1×` raw API list cost).
+  - Each pool includes `model_weights: [{ pool_key, series_key, model_label, effective_multiplier, auto_multiplier, override_multiplier, source, auto_samples, auto_device_count, auto_observed_at_ms }]`.
+  - For partial calendar ranges (`range=today|7d|30d`), official pool percentages do not match the window scope, so `official_remaining_pct: null`, `official_used_pct: null`, `unattributed_used_pct: null`, and `is_partial_range: true` are returned.
+
+### 8.4 Admin Model Weights Endpoints (Auth: `requireAdmin`)
+- `GET /api/v1/admin/overview` adds top-level `model_weights: [...]` (merging `model_quota_weights` with model series seen in `device_hourly_models` over the last 30 days, sorted by `pool_key, series_key`).
+- **`PUT /api/v1/admin/model-weights`**:
+  - Sets or clears (`null`) manual multiplier overrides per `(pool_key, series_key)`.
+  - **Request**:
+    ```json
+    {
+      "items": [
+        {
+          "pool_key": "gemini",
+          "series_key": "gemini-4-carbon",
+          "model_label": "Gemini 4 Carbon",
+          "override_multiplier": 3
+        },
+        {
+          "pool_key": "gemini",
+          "series_key": "gemini-4-neon",
+          "override_multiplier": null
+        }
+      ]
+    }
+    ```
+    *(Validates `pool_key` in `["gemini", "claude_gpt"]`, valid `series_key`, and `override_multiplier` either `null` or finite number in `[0.1, 20]`; returns `400 INVALID_PAYLOAD` otherwise, `401` if unauthenticated, `403` for `viewer`.)*
+  - **Response `200 OK`**:
+    ```json
+    {
+      "ok": true,
+      "model_weights": [
+        {
+          "pool_key": "gemini",
+          "series_key": "gemini-4-carbon",
+          "model_label": "Gemini 4 Carbon",
+          "effective_multiplier": 3,
+          "auto_multiplier": 3,
+          "override_multiplier": 3,
+          "source": "manual_override",
+          "auto_samples": 40,
+          "auto_device_count": 2,
+          "auto_observed_at_ms": 1796918310000
+        }
+      ]
+    }
+    ```
