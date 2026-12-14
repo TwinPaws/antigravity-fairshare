@@ -228,7 +228,7 @@
           <div class="card-header">
             <div class="card-heading">
               <h2 class="card-title">模型用量明细</h2>
-              <p class="card-subtitle">点击表头排序 · 费用按公开 API 单价估算</p>
+              <p class="card-subtitle">点击表头排序 · 费用主列为 1× API 账面价，非 1× 模型附注配额等效值</p>
             </div>
             <span id="models-count-badge" class="badge badge-neutral">0 个模型</span>
           </div>
@@ -270,8 +270,7 @@
       <!-- Footer Disclaimer -->
       <footer class="footer-disclaimer">
         <p>
-          <strong>说明：</strong>估算费用（USD）与缓存节省额均按公开 API 阶段单价计算，仅供家庭成员分摊参考，<strong>不代表</strong> Google AI Ultra 20x 的官方额度扣减规则。
-          顶部额度池的 5 小时与周剩余百分比直接取自官方额度快照，即使有未安装监控的设备在使用，也能准确反映真实剩余。
+          <strong>说明：</strong>看板同时保留 <strong>1× API 账面费用</strong>（按公开 API 阶段单价计算）与 <strong>配额等效消耗</strong>（自动同步 <code>usage-monitor</code> 实测的各模型官方扣额倍率折算，如 <code>3×</code> 模型每 <code>$1</code> 账面消耗计 <code>$3</code> 配额等效，仅用于对齐额度池占比；每周结账归档时自动锁定当期倍率，历史账单不受后续倍率变动影响）。整池剩余与已用百分比直接取自官方实时快照，若有未安装监控的设备消耗额度，会如实体现在待接入差额中。
         </p>
         <p class="footer-privacy">
           隐私保护：只汇总数值统计、模型 ID 与额度百分比，不会上报提示词、代码内容、本地路径、会话 ID 或原始邮箱。
