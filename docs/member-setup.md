@@ -152,7 +152,7 @@ os.environ['AGY_FAMILY_ACCOUNTS'] = userdata.get('AGY_FAMILY_ACCOUNTS')
 
 ## 二、隐私与安全验证
 
-采集器严格只读本地 `trajectory_store.sqlite`、`account_quota_history.json` 和定价表，仅上传按小时分桶的纯数值统计、模型 ID 与官方配额池剩余百分比；**绝不上传提示词、代码、文件路径、会话 ID 或原始 Gmail 邮箱**。
+采集器严格只读本地 `trajectory_store.sqlite`、`account_quota_history.json`、`cli-status-snapshot.json` 和定价表，仅上传按小时分桶的纯数值统计、模型 ID、模型扣额倍率、已校准池容量估算与官方配额池剩余百分比；**绝不上传提示词、代码、文件路径、会话 ID 或原始 Gmail 邮箱**。
 
 任何成员都可以随时离线核对即将上传的精确 JSON 内容（完全不发网络请求）：
 
@@ -247,6 +247,22 @@ curl https://<你的自定义域名>/api/v1/health
 2. 该成员专属的个人采集 `Token`（也可直接附带在「⚙️ 家庭管理」生成好的 `config.json`）。
 3. 管理员自己的看板访问地址 `https://<你的自定义域名>` 与只读家庭看板口令（`FAMILY_VIEWER_TOKEN`，切勿将管理员口令 `FAMILY_ADMIN_TOKEN` 发给普通成员）。
 
+### 6. 发布采集器更新包与配置 SHA-256 校验
+
+管理员发布新版采集器时，在仓库根目录运行打包脚本生成成员端 ZIP 与 `.sha256` 校验文件：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\pack-client.ps1 -Version v1.4.0
+```
+
+脚本会在输出目录同时生成 `agy-family-client-v1.4.0.zip` 与 `agy-family-client-v1.4.0.zip.sha256`，并在终端打印 `[ OK ] SHA-256: <64位十六进制>`。完成 GitHub Release 上传后，用管理员口令登录看板，打开 **「⚙️ 家庭管理 → 系统设置」**：
+
+1. **最新采集器版本号**：填写新版本号（如 `1.4.0`）。
+2. **更新包 / Release 下载链接**：填写 GitHub Release 页面链接或 `.zip` 直链（仅支持 `https://`）。
+3. **更新包 SHA-256 校验值**：粘贴打包脚本输出的 64 位十六进制 SHA-256（支持直接粘贴带 `sha256:` 前缀的字符串；留空则不强制校验，但客户端后台静默自动更新必须填写该项才会生效）。
+
+保存后，成员运行 `Windows一键更新.bat` 或 `./scripts/update-unix.sh` 时会自动读取服务端 `release_sha256`，在解压覆盖前校验压缩包完整性；若校验不匹配立即中止且不会改动现有文件。
+
 ---
 
 ## 四、常用运维与排查
@@ -281,3 +297,27 @@ node collector/bin/agy-family-collect.mjs --once --dry-run --since YYYY-MM-DD
 
 - 后端已内置自动检测状态机，检测到周剩余百分比异常回满时会自动切分新周期，并在看板额度卡片上标出 **🎉 福利提前重置**。
 - 如果希望立刻手动切分新周期，或需要撤销一次误判重置，直接点击看板右上角的 **「手动新开周期」** 按钮即可实时生效，无需任何成员重新同步。
+
+### 5. 更新包校验与可选后台静默自动更新
+
+- **手动更新指定校验值或锁定仓库**：
+  ```powershell
+  # Windows
+  pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-windows.ps1 `
+    -AllowedRepo "owner/repo" `
+    -ExpectedSha256 "<64位十六进制SHA-256>"
+  ```
+  ```bash
+  # macOS / Linux
+  ./scripts/update-unix.sh \
+    --allowed-repo "owner/repo" \
+    --expected-sha256 "<64位十六进制SHA-256>"
+  ```
+- **开启后台静默自动更新（默认关闭）**：在 `collector/config.json` 中显式启用 `"autoUpdate": true`，建议同时配置 `"autoUpdateRepo": "owner/repo"` 锁定 GitHub 仓库来源：
+  ```json
+  "autoUpdate": true,
+  "autoUpdateRepo": "owner/repo"
+  ```
+  - 仅在管理员已在看板「系统设置」同时配置有效 `https://` `release_download_url` 与合法 64 位 `release_sha256` 时才会触发。
+  - 自动跳过包含 `.git` 的开发克隆目录，避免覆盖本地代码；如单次升级失败会记录到 `collector/state.json` 并冷却 6 小时，且不影响正常的用量同步。
+  - 临时禁用可通过命令行传入 `--no-auto-update` 或设置环境变量 `AGY_FAMILY_AUTO_UPDATE=0`。

@@ -43,7 +43,8 @@
 5. **查看看板**：在浏览器打开**管理员发给你的家庭看板网址**，输入家庭看板口令即可实时查看！
 
 > **日常维护**：
-> - 看到看板提示「⬆️ 有新版」时原地升级（保留配置不重填）：双击根目录 **`Windows一键更新.bat`**
+> - 看到看板提示「⬆️ 有新版」时原地升级（保留配置不重填）：双击根目录 **`Windows一键更新.bat`**（服务端配置 `release_sha256` 后，更新脚本会在解压前强制校验压缩包 SHA-256）
+> - 可选后台静默自动更新：默认关闭（`"autoUpdate": false`）；在 `collector\config.json` 中设为 `"autoUpdate": true`（建议同时设置 `"autoUpdateRepo": "owner/repo"` 锁定来源仓库），且管理员已在后台填写 `release_download_url` 与 `release_sha256` 时，定时任务会在同步成功后自动校验并静默升级（自动跳过 Git 克隆目录，失败后冷却 6 小时）
 > - 随时排查状态 / 验证隐私数据：双击根目录 **`Windows一键自检.bat`**
 > - 随时停止并移除定时任务：双击根目录 **`Windows一键卸载.bat`**
 > - *（如果管理员已经发给你现成的 `config.json`，直接放进 `collector\config.json` 再双击安装，会自动跳过向导直接完成。）*
@@ -81,6 +82,7 @@ chmod +x scripts/*.sh
 | :--- | :--- | :--- |
 | `~/.gemini/antigravity/sidecar_data/usage-monitor/panel/data/trajectory_store.sqlite` | **只读 (`readOnly: true`)** | 按 `allowedAccounts` 白名单过滤家庭账号的调用步数，按 UTC+8 小时聚合 Token 与调用次数；**个人非家庭账号记录直接忽略丢弃** |
 | `~/.gemini/antigravity/sidecar_data/usage-monitor/panel/data/account_quota_history.json` | **只读** | 提取家庭账号的 Gemini 与 Claude/GPT 池 5 小时 / 周剩余百分比、重置时间及近 24h 拐点 |
+| `~/.gemini/antigravity/sidecar_data/usage-monitor/panel/data/cli-status-snapshot.json` | **只读** | 提取已校准的满池容量估算（仅取 `1×` 基准模型）及各模型系列的扣额倍率（仅提取数值与标准模型系列键） |
 | `pricing-catalog.json` / `remote_pricing_cache.json` | **只读** | 在本地按公开 API 单价换算参考 USD 费用与缓存节省金额 |
 
 ### 2. 上传到云端的精确 JSON 字段清单
@@ -173,10 +175,10 @@ npm run deploy
    - 在 **「成员与 Token」** 直接新建成员并复制每人专属 Token（或命令行用 `manage-members.mjs create`）；
    - 在 **「配额份额」** 为成员分配 `5x / 10x / 20x` 权重；
    - 在 **「满池容量」** 推荐手动锁死 Ultra 20x 基准（`Gemini: 600 / 2400`，`Claude & GPT: 24 / 48`），避免多人并发时单机自动校准偏低；
-   - 在 **「周期与起算」** 设置统计起算时间，并填入你的 GitHub Releases 地址，成员即可通过 `Windows一键更新.bat` / `scripts/update-unix.sh` 自动升级。
-2. 如需给成员打包不含后端源码的纯净客户端 ZIP，在仓库根目录运行：
+   - 在 **「周期与起算」** 设置统计起算时间，并在 **「系统设置」** 填入 GitHub Releases 链接与打包产物输出的 `SHA-256` 校验值，成员即可通过 `Windows一键更新.bat` / `scripts/update-unix.sh` 或可选 `autoUpdate` 安全升级。
+2. 如需给成员打包不含后端源码的纯净客户端 ZIP（同时自动生成 `.zip.sha256` 校验文件），在仓库根目录运行：
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\pack-client.ps1 -Version v1.3.0
+   powershell -ExecutionPolicy Bypass -File .\scripts\pack-client.ps1 -Version v1.4.0
    ```
 
 ---
@@ -188,7 +190,8 @@ npm run deploy
   └── usage-monitor sidecar_data (严格只读)
         ├── trajectory_store.sqlite      --> 按家庭邮箱白名单聚合 UTC+8 小时级用量与模型明细
         ├── pricing-catalog.json         --> 本地估算公开 API 费用 (USD) 与缓存节省
-        └── account_quota_history.json   --> Gemini & Claude/GPT 5h / 周剩余 % 与拐点
+        ├── account_quota_history.json   --> Gemini & Claude/GPT 5h / 周剩余 % 与拐点
+        └── cli-status-snapshot.json     --> 1x 基准满池容量校准与模型扣额倍率
               │
               ▼ HTTPS POST /api/v1/ingest (每成员独立 Bearer Token + PII 门禁)
 Cloudflare Worker + D1 (https://<你的自定义域名>)

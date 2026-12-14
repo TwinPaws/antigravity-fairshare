@@ -1,6 +1,6 @@
 # Antigravity Family Quota Monitor — Protocol & Contract Specification (v1)
 
-> **Status**: Frozen (v1 + v1.1 Extension — see Section 6 for v1.1 Dual-Role Auth, Quota Allocation, Auto-Calibration & Admin API)  
+> **Status**: Frozen (v1 + v1.1–v1.4 Extensions — see Sections 6–8 for Dual-Role Auth, Quota Allocation, Release SHA-256 Verification & Model Quota Multipliers)  
 > **Production Endpoint**: `https://quota.example.com` (Cloudflare Workers + D1)  
 > **Local Dev Endpoint**: `http://127.0.0.1:8787` (`wrangler dev --local`)  
 > **Schema Reference**: [`backends/cloudflare-worker/schema.sql`](../backends/cloudflare-worker/schema.sql) & [`migrations/002_quota_shares_and_admin.sql`](../backends/cloudflare-worker/migrations/002_quota_shares_and_admin.sql)
@@ -232,7 +232,7 @@ Standard error codes: `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404)
 ## 4. Exact HTTP API Contract
 
 ### 4.1 `GET /api/v1/health` (Public)
-Used by `agy-family-doctor.mjs` to test connectivity, TLS, and proxy configuration.
+Used by `agy-family-doctor.mjs`, platform updaters, and collector auto-update to check connectivity, TLS, proxy configuration, and release metadata.
 
 **Response `200 OK`**:
 ```json
@@ -240,7 +240,10 @@ Used by `agy-family-doctor.mjs` to test connectivity, TLS, and proxy configurati
   "ok": true,
   "service": "agy-family-quota-monitor",
   "schema_version": 1,
-  "version": "1.0.0",
+  "version": "1.4.0",
+  "latest_collector_version": "1.4.0",
+  "release_download_url": "",
+  "release_sha256": null,
   "timezone": "Asia/Shanghai",
   "pool_mode": "shared",
   "tracking_start_ms": 1796832000000,
@@ -977,8 +980,9 @@ Returns members (NEVER includes `ingest_token_hash`), pool capacities, and group
     "tracking_start_ms": 1796832000000,
     "pool_mode": "shared",
     "timezone": "Asia/Shanghai",
-    "latest_collector_version": "1.3.0",
-    "release_download_url": ""
+    "latest_collector_version": "1.4.0",
+    "release_download_url": "",
+    "release_sha256": null
   }
 }
 ```
@@ -1042,21 +1046,27 @@ Sets or clears (`null`) manual full-pool USD capacity overrides for a pool.
 - **Response `200 OK`**: `{ "ok": true, "pool_capacity": {...}, "pool_capacities": [...] }`
 
 #### 7. `PUT /api/v1/admin/settings`
-Updates group runtime settings (`tracking_start_ms` positive integer ms, `pool_mode: "shared" | "per_member"`, `latest_collector_version` SemVer string, and/or `release_download_url` empty string or `https://` URL <= 512 chars). Updating `tracking_start_ms` also syncs Cycle #1 (`open_reason = 'activation', cycle_number = 1`) `cycle_start_ms`.
-- **Request**: `{ "tracking_start_ms": 1796832000000, "pool_mode": "shared", "latest_collector_version": "1.3.0", "release_download_url": "https://github.com/owner/repo/releases/latest" }`
-- **Response `200 OK`**: `{ "ok": true, "settings": { "tracking_start_ms": 1796832000000, "pool_mode": "shared", "timezone": "Asia/Shanghai", "latest_collector_version": "1.3.0", "release_download_url": "https://github.com/owner/repo/releases/latest" } }`
+Updates group runtime settings (`tracking_start_ms` positive integer ms, `pool_mode: "shared" | "per_member"`, `latest_collector_version` SemVer string, `release_download_url` empty string or `https://` URL <= 512 chars, and/or `release_sha256` `null`, empty string, or 64-hex SHA-256 with optional `sha256:` prefix). Invalid `release_sha256` format returns `400 INVALID_PAYLOAD`. Updating `tracking_start_ms` also syncs Cycle #1 (`open_reason = 'activation', cycle_number = 1`) `cycle_start_ms`.
+- **Request**: `{ "tracking_start_ms": 1796832000000, "pool_mode": "shared", "latest_collector_version": "1.4.0", "release_download_url": "https://github.com/owner/repo/releases/latest", "release_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }`
+- **Response `200 OK`**: `{ "ok": true, "settings": { "tracking_start_ms": 1796832000000, "pool_mode": "shared", "timezone": "Asia/Shanghai", "latest_collector_version": "1.4.0", "release_download_url": "https://github.com/owner/repo/releases/latest", "release_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" } }`
 
 ---
 
-## 7. v1.3.0 Collector Version Notification & Self-Update Contract
+## 7. v1.3.0–v1.4.0 Collector Version Notification, Release SHA-256 & Opt-In Auto-Update Contract
 
-- `app_settings` stores two optional keys (additive, zero D1 schema migration required):
-  - `latest_collector_version` (default `"1.3.0"`, canonical SemVer without leading `v`)
+- `app_settings` stores three optional release keys (additive, zero D1 schema migration required):
+  - `latest_collector_version` (default `"1.4.0"`, canonical SemVer without leading `v`; server floor auto-advances to deployed `SERVICE_VERSION`)
   - `release_download_url` (default `""`, empty string or validated `https://` URL pointing to GitHub Releases or a direct `.zip` archive)
-- Both keys are exposed on:
-  - `GET /api/v1/health` (public, consumed by `scripts/update-windows.ps1` and `scripts/update-unix.sh`)
+  - `release_sha256` (default `null`, nullable lowercase 64-hex SHA-256 checksum of the release ZIP; accepts optional `sha256:` prefix on input and clears to `null` on `null` or `""`)
+- All three keys are exposed on:
+  - `GET /api/v1/health` (public, consumed by `scripts/update-windows.ps1`, `scripts/update-unix.sh`, and `collector/lib/auto-update.mjs`)
   - `GET /api/v1/dashboard/summary` under `meta` (consumed by Dashboard `renderDevicesPanel` to display `⬆️ 有新版 vX.Y.Z` on devices whose `collector_version < latest_collector_version`)
-  - `GET /api/v1/admin/overview` & `PUT /api/v1/admin/settings` under `settings` (admin-only editable)
+  - `GET /api/v1/admin/overview` & `PUT /api/v1/admin/settings` under `settings` (admin-only editable via `requireAdmin`)
+- **Pre-Extraction Integrity Verification & Repo Pinning**:
+  - `scripts/update-windows.ps1` (`-ExpectedSha256`, `-AllowedRepo`) and `scripts/update-unix.sh` (`--expected-sha256`, `--allowed-repo`) compute the downloaded ZIP's SHA-256 before extraction. When an expected hash is provided explicitly or inherited from `health.release_sha256` (for server-supplied release URLs), any mismatch aborts immediately before extraction. When an allowed repository (`owner/repo`) is configured, the candidate URL must match `^https://github.com/<owner>/<repo>(?:/|$)` (case-insensitive).
+- **Opt-In Background Auto-Update (`collector/lib/auto-update.mjs`)**:
+  - Controlled by `autoUpdate` (default `false`; env `AGY_FAMILY_AUTO_UPDATE`, CLI override `--no-auto-update`) and optional `autoUpdateRepo` (`owner/repo`; env `AGY_FAMILY_AUTO_UPDATE_REPO`).
+  - Triggered only after a successful `--once` sync and before lock release. Enforces 7 safety gates: opt-in enabled & non-dry-run/non-daemon/non-ephemeral, HTTPS endpoint (rejects `insecureEndpoint`), skips `.git` clones, `latest_collector_version > COLLECTOR_VERSION`, valid `https://` `release_download_url` AND valid 64-hex `release_sha256` (refuses background auto-update if `release_sha256` is missing), `autoUpdateRepo` match if configured, and 6-hour per-version failure cooldown recorded in `state.json`.
 
 ---
 

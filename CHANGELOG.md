@@ -4,6 +4,21 @@ All notable changes to **Antigravity Family Group Quota Monitor** are documented
 
 ---
 
+## [v1.4.0] — 2026-12-14
+
+### Added
+- **Automatic Model Quota Multiplier Sync & Cycle Weight Snapshots**:
+  - **Collector (`collector/lib/quota.mjs`, `collector/lib/pricing.mjs`)**: Extracts `models[].multiplier` from `cli-status-snapshot.json` into `rate_estimate.model_multipliers` (requiring at least 2 valid finite entries and `samples >= 5`). When `rateEstimate.models` is present, pool-level `eq_full_5h_usd` and `eq_full_weekly_usd` are calibrated exclusively from `1×` baseline rows (`|multiplier - 1| <= 0.05`) instead of fluctuating with the last-used model. Shared canonical `resolveModelSeriesKey` normalization aligns display labels and model IDs across collector and backend.
+  - **Backend & D1 (`backends/cloudflare-worker/migrations/003_model_quota_weights.sql`, `src/ingest.js`, `src/dashboard.js`, `src/cycles.js`, `src/admin.js`)**: Stores per-device multiplier observations in `device_model_multipliers`, computes cross-device 7-day medians into `model_quota_weights` with optional admin override (`PUT /api/v1/admin/model-weights`), freezes per-pool weights into `quota_cycles.weights_snapshot_json` on cycle close (cleared on `POST /api/v1/cycles/undo`), and preserves unmultiplied `1×` raw API list cost in `device_hourly_models.cost_usd`.
+  - **Dashboard Dual-Metric Display & Partial-Range Fix (`backends/cloudflare-worker/public/`)**: Displays both quota-equivalent cost (`quota_cost_usd`) and raw `1×` API list cost (`raw_api_cost_usd`), adds per-model multiplier overrides in the Admin Panel, and nulls mismatched official/unattributed pool percentages on partial calendar ranges (`today` / `7d` / `30d`, `is_partial_range: true`).
+- **Release Package SHA-256 Verification & Opt-In Background Auto-Update**:
+  - **Backend (`app_settings`, `/api/v1/health`, `/api/v1/dashboard/summary`, `/api/v1/admin/overview`, `PUT /api/v1/admin/settings`, Admin Panel)**: Adds optional `release_sha256` (normalized lowercase 64-hex, zero D1 schema migration) and auto-advances the `latest_collector_version` floor to the deployed Worker version.
+  - **Cross-Platform Updaters (`scripts/update-windows.ps1`, `scripts/update-unix.sh`)**: Adds `-ExpectedSha256` / `--expected-sha256` pre-extraction SHA-256 verification (automatically applying `health.release_sha256` when using the server-configured release URL) and `-AllowedRepo` / `--allowed-repo` GitHub repository pinning; aborts before extraction on any hash or repository mismatch.
+  - **Collector Opt-In Auto-Update (`collector/lib/auto-update.mjs`, `collector/lib/config.mjs`, `collector/bin/agy-family-collect.mjs`)**: Adds opt-in `autoUpdate` (default `false`) and optional `autoUpdateRepo` pinning; runs after a successful `--once` sync before lock release behind 7 safety gates (`.git` clone protection, HTTPS-only URL, mandatory valid `release_sha256`, optional repo pinning, and 6-hour per-version failure cooldown persisted in `state.json`).
+  - **Client Packaging (`scripts/pack-client.ps1`)**: Updates default `-Version` to `v1.4.0`, computes SHA-256 after the Unix Central Directory patch, writes `<pkgName>.zip.sha256` (UTF-8 without BOM), and prints `[ OK ] SHA-256: <hex>`.
+
+---
+
 ## [v1.3.1] — 2026-12-14
 
 ### Fixed
@@ -81,9 +96,6 @@ All notable changes to **Antigravity Family Group Quota Monitor** are documented
 
 ## Roadmap (Planned / Extension Points)
 
-- **v1.4 — Signed Release Integrity & Opt-In Background Auto-Update**:
-  - Add optional `release_sha256` (64-hex) to `app_settings`, `/api/v1/health`, and Admin Settings (zero D1 schema migration), and verify downloaded ZIP integrity in both `scripts/update-windows.ps1` and `scripts/update-unix.sh` (`-ExpectedSha256` / `--expected-sha256`).
-  - Add opt-in `autoUpdate` (default `false`) and optional `autoUpdateRepo` pinning in `collector/config.json`: after a successful `--once` sync, when `health.latest_collector_version > COLLECTOR_VERSION` and `release_sha256` matches, silently invoke the platform updater (`windowsHide: true`, `-SkipSync`) with failure cooldown (`state.json`) so the next scheduled run seamlessly starts on the new version.
 - **v2.0 — Quota Threshold & Over-Share Push Alerts** *(hook already reserved)*:
   - Implement `afterIngestHook(env, ctx, summary)` in `backends/cloudflare-worker/src/ingest.js` to send Feishu / WeChat / Telegram webhook notifications when a shared pool drops below 20% or a member crosses 80% / 100% of their allocated share (with cooldown deduplication).
 - **v2.1 — Historical Cycle Comparison**:

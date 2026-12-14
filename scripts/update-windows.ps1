@@ -16,6 +16,8 @@ param(
   [string]$ConfigPath = "",
   [string]$Endpoint = "",
   [string]$ZipUrl = "",
+  [string]$ExpectedSha256 = "",
+  [string]$AllowedRepo = "",
   [switch]$Force,
   [switch]$CheckOnly,
   [switch]$SkipSync,
@@ -62,6 +64,31 @@ function Compare-SemVer([string]$A, [string]$B) {
     if ($va[$i] -gt $vb[$i]) { return 1 }
   }
   return 0
+}
+
+function Normalize-Sha256([string]$Raw) {
+  if ([string]::IsNullOrWhiteSpace($Raw)) { return "" }
+  $clean = $Raw.Trim() -replace '^(?i)sha256:', ''
+  $clean = $clean.Trim().ToLowerInvariant()
+  if ($clean -match '^[0-9a-f]{64}$') {
+    return $clean
+  }
+  return $null
+}
+
+function Get-FileSha256Hex([string]$FilePath) {
+  $sha256 = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [System.IO.File]::OpenRead($FilePath)
+    try {
+      $hashBytes = $sha256.ComputeHash($stream)
+      return ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
+    } finally {
+      $stream.Dispose()
+    }
+  } finally {
+    $sha256.Dispose()
+  }
 }
 
 function Test-SafeHttpsUrl([string]$Url) {
@@ -141,7 +168,7 @@ function Resolve-ReleaseZipUrl([string]$InputUrl, [hashtable]$ProxyParams) {
     Write-Info "正在解析 GitHub Release 下载地址: $apiUrl"
     $headers = @{
       "Accept"     = "application/vnd.github+json"
-      "User-Agent" = "agy-family-updater/1.3.0"
+      "User-Agent" = "agy-family-updater/1.4.0"
     }
     $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 20 @ProxyParams
     if ($rel -and $rel.assets) {
@@ -268,6 +295,18 @@ try {
   $repoRoot     = (Resolve-Path (Join-Path $scriptDir "..")).Path
   $collectorDir = Join-Path $repoRoot "collector"
 
+  $normalizedExpectedSha256 = Normalize-Sha256 $ExpectedSha256
+  if ($null -eq $normalizedExpectedSha256) {
+    throw "参数 -ExpectedSha256 格式无效（必须为 64 位十六进制 SHA-256，可选 sha256: 前缀）: $ExpectedSha256"
+  }
+
+  $trimmedAllowedRepo = $AllowedRepo.Trim()
+  if (-not [string]::IsNullOrWhiteSpace($trimmedAllowedRepo)) {
+    if ($trimmedAllowedRepo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+      throw "参数 -AllowedRepo 格式无效（必须为 owner/repo）: $AllowedRepo"
+    }
+  }
+
   if (-not (Test-Path (Join-Path $collectorDir "bin\agy-family-collect.mjs"))) {
     throw "未找到采集器目录: $collectorDir"
   }
@@ -305,6 +344,7 @@ try {
 
   $remoteVer = $null
   $serverReleaseUrl = ""
+  $serverReleaseSha256 = ""
 
   if ($resolvedEndpoint) {
     if (-not (Test-SafeEndpointUrl $resolvedEndpoint)) {
@@ -322,6 +362,17 @@ try {
           }
           if ($health.PSObject.Properties.Name -contains "release_download_url" -and $health.release_download_url) {
             $serverReleaseUrl = ([string]$health.release_download_url).Trim()
+          }
+          if ($health.PSObject.Properties.Name -contains "release_sha256" -and $null -ne $health.release_sha256) {
+            $rawHealthSha = [string]$health.release_sha256
+            if (-not [string]::IsNullOrWhiteSpace($rawHealthSha)) {
+              $normHealthSha = Normalize-Sha256 $rawHealthSha
+              if ($null -ne $normHealthSha) {
+                $serverReleaseSha256 = $normHealthSha
+              } else {
+                Write-Warn "云端返回的 release_sha256 格式无效，已忽略。"
+              }
+            }
           }
         }
         if ($remoteVer) {
@@ -381,10 +432,14 @@ try {
       Pop-Location
     }
   } else {
+    $usedServerReleaseUrl = $false
     $candidateUrl = if (-not [string]::IsNullOrWhiteSpace($ZipUrl)) {
       $ZipUrl.Trim()
-    } else {
+    } elseif (-not [string]::IsNullOrWhiteSpace($serverReleaseUrl)) {
+      $usedServerReleaseUrl = $true
       $serverReleaseUrl
+    } else {
+      ""
     }
 
     if (-not $candidateUrl) {
@@ -403,6 +458,20 @@ try {
     }
 
     Assert-SafeHttpsUrl $candidateUrl "更新链接"
+
+    if (-not [string]::IsNullOrWhiteSpace($trimmedAllowedRepo)) {
+      $repoPattern = '^https://github\.com/' + [regex]::Escape($trimmedAllowedRepo) + '(?:/|$)'
+      if ($candidateUrl -inotmatch $repoPattern) {
+        throw "更新链接域名或仓库不在允许列表内（仅允许 https://github.com/$trimmedAllowedRepo/...）: $candidateUrl"
+      }
+    }
+
+    $effectiveSha256 = ""
+    if (-not [string]::IsNullOrWhiteSpace($normalizedExpectedSha256)) {
+      $effectiveSha256 = $normalizedExpectedSha256
+    } elseif ($usedServerReleaseUrl -and -not [string]::IsNullOrWhiteSpace($serverReleaseSha256)) {
+      $effectiveSha256 = $serverReleaseSha256
+    }
 
     $downloadUrl = Resolve-ReleaseZipUrl $candidateUrl $proxyParams
     if (-not $downloadUrl) {
@@ -431,6 +500,15 @@ try {
     }
     if ($magic[0] -ne 0x50 -or $magic[1] -ne 0x4B) {
       throw "下载的文件不是有效的 ZIP 压缩包（缺少 PK 文件头，可能被网络代理或登录页拦截）。"
+    }
+
+    $actualSha256 = Get-FileSha256Hex $zipFile
+    Write-Info "更新包 SHA-256: $actualSha256"
+    if (-not [string]::IsNullOrWhiteSpace($effectiveSha256)) {
+      if ($actualSha256 -ne $effectiveSha256) {
+        throw "更新包 SHA-256 校验失败！期望: $effectiveSha256，实际: $actualSha256（已拒绝解压覆盖）"
+      }
+      Write-Ok "SHA-256 完整性校验通过！"
     }
 
     Write-Info "正在解压并校验更新包完整性..."

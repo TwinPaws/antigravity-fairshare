@@ -3,11 +3,11 @@
 .SYNOPSIS
   打包纯成员端成品压缩包（供 GitHub Release 附件下载，不含后端代码、测试与个人配置）。
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File .\scripts\pack-client.ps1 -Version v1.3.0
+  powershell -ExecutionPolicy Bypass -File .\scripts\pack-client.ps1 -Version v1.4.0
 #>
 [CmdletBinding()]
 param(
-  [string]$Version = "v1.3.1",
+  [string]$Version = "v1.4.0",
   [string]$OutDir = ""
 )
 
@@ -150,8 +150,27 @@ try {
     [System.IO.File]::WriteAllBytes($zipPath, $zipBytes)
   }
 
+  $sha256 = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $hashStream = [System.IO.File]::OpenRead($zipPath)
+    try {
+      $hashBytes = $sha256.ComputeHash($hashStream)
+      $zipSha256 = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
+    } finally {
+      $hashStream.Dispose()
+    }
+  } finally {
+    $sha256.Dispose()
+  }
+
+  $shaFilePath = "$zipPath.sha256"
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($shaFilePath, "$zipSha256  $pkgName.zip`n", $utf8NoBom)
+
   $sizeKb = [Math]::Round((Get-Item $zipPath).Length / 1KB, 1)
   Write-Host "[ OK ] 已生成纯净成员成品包: $zipPath ($sizeKb KB)" -ForegroundColor Green
+  Write-Host "[ OK ] SHA-256: $zipSha256" -ForegroundColor Green
+  Write-Host "[ OK ] 已写入校验文件: $shaFilePath" -ForegroundColor Green
 } finally {
   if (Test-Path $stageRoot) {
     [System.IO.Directory]::Delete($stageRoot, $true)

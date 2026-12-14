@@ -134,39 +134,121 @@ is_safe_endpoint_url() {
   return 1
 }
 
+normalize_sha256() {
+  local raw="$1"
+  local clean=""
+  clean="$(printf '%s' "${raw}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  if [[ -z "${clean}" ]]; then
+    printf ''
+    return 0
+  fi
+  clean="$(printf '%s' "${clean}" | tr '[:upper:]' '[:lower:]' | sed -e 's/^sha256://' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  if [[ "${clean}" =~ ^[0-9a-f]{64}$ ]]; then
+    printf '%s' "${clean}"
+    return 0
+  fi
+  return 1
+}
+
+matches_allowed_repo() {
+  local url="$1"
+  local repo="$2"
+  local url_lc=""
+  local prefix_lc=""
+  url_lc="$(printf '%s' "${url}" | tr '[:upper:]' '[:lower:]')"
+  prefix_lc="https://github.com/$(printf '%s' "${repo}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "${url_lc}" == "${prefix_lc}" || "${url_lc}" == "${prefix_lc}/"* ]]; then
+    return 0
+  fi
+  return 1
+}
+
+compute_sha256() {
+  local file_path="$1"
+  local node_bin="$2"
+  if [[ -n "${node_bin}" ]]; then
+    "${node_bin}" -e '
+      const fs = require("node:fs");
+      const crypto = require("node:crypto");
+      const h = crypto.createHash("sha256");
+      const fd = fs.openSync(process.argv[1], "r");
+      try {
+        const buf = Buffer.allocUnsafe(65536);
+        let n = 0;
+        while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+          h.update(buf.subarray(0, n));
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      process.stdout.write(h.digest("hex"));
+    ' "${file_path}"
+    return 0
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum < "${file_path}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]'
+    return 0
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 < "${file_path}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]'
+    return 0
+  fi
+  return 1
+}
+
 main() {
   local CONFIG_PATH=""
   local ENDPOINT=""
   local ZIP_URL=""
+  local EXPECTED_SHA256=""
+  local ALLOWED_REPO=""
   local FORCE=0
   local CHECK_ONLY=0
   local SKIP_SYNC=0
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --config)     CONFIG_PATH="$2"; shift 2 ;;
-      --endpoint)   ENDPOINT="$2"; shift 2 ;;
-      --zip-url)    ZIP_URL="$2"; shift 2 ;;
-      --force)      FORCE=1; shift ;;
-      --check-only) CHECK_ONLY=1; shift ;;
-      --skip-sync)  SKIP_SYNC=1; shift ;;
+      --config)          [[ $# -ge 2 ]] || { err "参数 --config 缺少值"; return 1; }; CONFIG_PATH="$2"; shift 2 ;;
+      --endpoint)        [[ $# -ge 2 ]] || { err "参数 --endpoint 缺少值"; return 1; }; ENDPOINT="$2"; shift 2 ;;
+      --zip-url)         [[ $# -ge 2 ]] || { err "参数 --zip-url 缺少值"; return 1; }; ZIP_URL="$2"; shift 2 ;;
+      --expected-sha256) [[ $# -ge 2 ]] || { err "参数 --expected-sha256 缺少值"; return 1; }; EXPECTED_SHA256="$2"; shift 2 ;;
+      --allowed-repo)    [[ $# -ge 2 ]] || { err "参数 --allowed-repo 缺少值"; return 1; }; ALLOWED_REPO="$2"; shift 2 ;;
+      --force)           FORCE=1; shift ;;
+      --check-only)      CHECK_ONLY=1; shift ;;
+      --skip-sync)       SKIP_SYNC=1; shift ;;
       -h|--help)
         cat <<'EOF'
 用法: ./scripts/update-unix.sh [选项]
   自动检查云端最新采集器版本并原地升级（严格保留 collector/config.json 与 state.json）。
 
-  --config <path>    指定 config.json 路径（默认 collector/config.json）
-  --endpoint <url>   覆盖云端服务地址（默认从 config.json 读取）
-  --zip-url <url>    手动指定 GitHub Releases 链接或 .zip 下载直链（仅支持 https://）
-  --force            即使当前已是最新版本或降级也强制更新
-  --check-only       仅检查版本，不执行下载与覆盖
-  --skip-sync        跳过更新后的自检与快速同步
+  --config <path>          指定 config.json 路径（默认 collector/config.json）
+  --endpoint <url>         覆盖云端服务地址（默认从 config.json 读取）
+  --zip-url <url>          手动指定 GitHub Releases 链接或 .zip 下载直链（仅支持 https://）
+  --expected-sha256 <hex>  校验更新包 SHA-256（64 位十六进制，可选 sha256: 前缀）
+  --allowed-repo <o/r>     限制更新链接必须属于指定的 GitHub 仓库（格式 owner/repo）
+  --force                  即使当前已是最新版本或降级也强制更新
+  --check-only             仅检查版本，不执行下载与覆盖
+  --skip-sync              跳过更新后的自检与快速同步
 EOF
         return 0
         ;;
       *) err "未知参数: $1"; return 1 ;;
     esac
   done
+
+  local NORMALIZED_EXPECTED_SHA256=""
+  if [[ -n "${EXPECTED_SHA256}" ]]; then
+    if ! NORMALIZED_EXPECTED_SHA256="$(normalize_sha256 "${EXPECTED_SHA256}")" || [[ -z "${NORMALIZED_EXPECTED_SHA256}" ]]; then
+      err "参数 --expected-sha256 格式无效（必须为 64 位十六进制 SHA-256，可选 sha256: 前缀）: ${EXPECTED_SHA256}"
+      return 1
+    fi
+  fi
+
+  if [[ -n "${ALLOWED_REPO}" ]]; then
+    ALLOWED_REPO="$(printf '%s' "${ALLOWED_REPO}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [[ ! "${ALLOWED_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+      err "参数 --allowed-repo 格式无效（必须为 owner/repo）: ${ALLOWED_REPO}"
+      return 1
+    fi
+  fi
 
   local SCRIPT_DIR
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -224,6 +306,7 @@ EOF
 
   local REMOTE_VER=""
   local SERVER_RELEASE_URL=""
+  local SERVER_RELEASE_SHA256=""
 
   if [[ -n "${ENDPOINT}" && -n "${NODE_BIN}" ]] && command -v curl >/dev/null 2>&1; then
     if ! is_safe_endpoint_url "${ENDPOINT}" "${NODE_BIN}"; then
@@ -243,6 +326,19 @@ EOF
           const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
           process.stdout.write(String(data.release_download_url || "").trim());
         ' 2>/dev/null || true)"
+        local RAW_SERVER_SHA256=""
+        RAW_SERVER_SHA256="$(printf '%s' "${HEALTH_JSON}" | "${NODE_BIN}" -e '
+          const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+          process.stdout.write(String(data.release_sha256 || "").trim());
+        ' 2>/dev/null || true)"
+        if [[ -n "${RAW_SERVER_SHA256}" ]]; then
+          if SERVER_RELEASE_SHA256="$(normalize_sha256 "${RAW_SERVER_SHA256}")"; then
+            :
+          else
+            SERVER_RELEASE_SHA256=""
+            warn "云端返回的 release_sha256 格式无效，已忽略。"
+          fi
+        fi
         if [[ -n "${REMOTE_VER}" ]]; then
           info "云端最新版本: v${REMOTE_VER}"
         fi
@@ -289,7 +385,14 @@ EOF
     git -C "${REPO_ROOT}" pull --ff-only
     ok "Git 代码更新完成！"
   else
-    local CANDIDATE_URL="${ZIP_URL:-${SERVER_RELEASE_URL}}"
+    local USED_SERVER_RELEASE_URL=0
+    local CANDIDATE_URL=""
+    if [[ -n "${ZIP_URL}" ]]; then
+      CANDIDATE_URL="${ZIP_URL}"
+    elif [[ -n "${SERVER_RELEASE_URL}" ]]; then
+      CANDIDATE_URL="${SERVER_RELEASE_URL}"
+      USED_SERVER_RELEASE_URL=1
+    fi
     if [[ -z "${CANDIDATE_URL}" && -t 0 ]]; then
       warn "管理员尚未在看板「家庭管理 -> 系统设置」中填写更新包 / Release 链接。"
       printf '请粘贴 GitHub Releases 页面链接或 .zip 下载地址（直接回车取消）：'
@@ -306,6 +409,20 @@ EOF
     if ! is_safe_https_url "${CANDIDATE_URL}" "${NODE_BIN}"; then
       err "更新链接必须为有效的 https:// 地址且不能包含用户名/密码（userinfo）: ${CANDIDATE_URL}"
       return 1
+    fi
+
+    if [[ -n "${ALLOWED_REPO}" ]]; then
+      if ! matches_allowed_repo "${CANDIDATE_URL}" "${ALLOWED_REPO}"; then
+        err "更新链接域名或仓库不在允许列表内（仅允许 https://github.com/${ALLOWED_REPO}/...）: ${CANDIDATE_URL}"
+        return 1
+      fi
+    fi
+
+    local EFFECTIVE_SHA256=""
+    if [[ -n "${NORMALIZED_EXPECTED_SHA256}" ]]; then
+      EFFECTIVE_SHA256="${NORMALIZED_EXPECTED_SHA256}"
+    elif [[ "${USED_SERVER_RELEASE_URL}" -eq 1 && -n "${SERVER_RELEASE_SHA256}" ]]; then
+      EFFECTIVE_SHA256="${SERVER_RELEASE_SHA256}"
     fi
 
     if ! command -v curl >/dev/null 2>&1; then
@@ -375,6 +492,24 @@ EOF
     if [[ "${ZIP_MAGIC}" != "PK" ]]; then
       err "下载的文件不是有效的 ZIP 压缩包（缺少 PK 文件头，可能被网络代理或登录页拦截）。"
       return 1
+    fi
+
+    local ACTUAL_SHA256=""
+    if ! ACTUAL_SHA256="$(compute_sha256 "${ZIP_FILE}" "${NODE_BIN}")" || [[ ! "${ACTUAL_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+      if [[ -n "${EFFECTIVE_SHA256}" ]]; then
+        err "无法计算更新包 SHA-256（缺少 node、sha256sum 或 shasum），已拒绝解压覆盖。"
+        return 1
+      fi
+      warn "无法计算更新包 SHA-256（缺少 node、sha256sum 或 shasum）。"
+    else
+      info "更新包 SHA-256: ${ACTUAL_SHA256}"
+      if [[ -n "${EFFECTIVE_SHA256}" ]]; then
+        if [[ "${ACTUAL_SHA256}" != "${EFFECTIVE_SHA256}" ]]; then
+          err "更新包 SHA-256 校验失败！期望: ${EFFECTIVE_SHA256}，实际: ${ACTUAL_SHA256}（已拒绝解压覆盖）"
+          return 1
+        fi
+        ok "SHA-256 完整性校验通过！"
+      fi
     fi
 
     info "正在解压并校验更新包完整性..."
