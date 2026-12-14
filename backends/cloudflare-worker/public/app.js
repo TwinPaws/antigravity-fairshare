@@ -60,6 +60,15 @@ const CAPACITY_SOURCE_LABELS = {
   default_baseline: '默认基准',
 };
 
+const WEIGHT_SOURCE_META = {
+  manual_override: { label: '手动锁定', cls: 'cap-manual_override' },
+  calibrated: { label: '自动', cls: 'cap-calibrated' },
+  default: { label: '默认', cls: 'cap-default_baseline' },
+};
+
+const WEIGHT_MIN = 0.1;
+const WEIGHT_MAX = 20;
+
 const ALLOC_STATUS_TONE = { ok: 'green', warning: 'amber', over: 'red' };
 const SHARE_PRESETS = [5, 10, 20];
 const SHARES_MIN = 0.5;
@@ -235,6 +244,39 @@ function formatShares(n) {
   const v = Number(n);
   if (!Number.isFinite(v)) return '—';
   return `${Number.isInteger(v) ? v : v.toFixed(1).replace(/\.0$/, '')}x`;
+}
+
+function formatMultiplier(n) {
+  const v = Number(n);
+  if (n == null || !Number.isFinite(v) || v <= 0) return '—';
+  const rounded = Math.round(v * 100) / 100;
+  return `${Number.isInteger(rounded) ? rounded : String(rounded)}×`;
+}
+
+function hasDualCostDiff(quotaUsd, rawUsd) {
+  if (rawUsd == null || quotaUsd == null) return false;
+  const q = Number(quotaUsd);
+  const r = Number(rawUsd);
+  return Number.isFinite(q) && Number.isFinite(r) && Math.abs(q - r) >= 0.05;
+}
+
+function weightSourceMeta(source) {
+  return WEIGHT_SOURCE_META[source] || WEIGHT_SOURCE_META.default;
+}
+
+function formatWeightAutoText(w) {
+  const autoMult = w?.auto_multiplier != null && Number.isFinite(Number(w.auto_multiplier))
+    ? Number(w.auto_multiplier)
+    : null;
+  if (autoMult == null) return '默认 1×';
+  const parts = [];
+  const samples = Number(w.auto_samples) || 0;
+  const devs = Number(w.auto_device_count) || 0;
+  if (samples > 0) parts.push(`${samples} 样本`);
+  if (devs > 0) parts.push(`${devs} 设备`);
+  return parts.length > 0
+    ? `自动 ${formatMultiplier(autoMult)} (${parts.join(' · ')})`
+    : `自动 ${formatMultiplier(autoMult)}`;
 }
 
 function formatPct(n, digits = 1) {
@@ -965,6 +1007,8 @@ function renderKpiStrip(data) {
   }
 
   const unpriced = Number(k.unpriced_calls) || 0;
+  const totalsQuotaUsd = data.totals?.quota_cost_usd ?? k.quota_cost_usd;
+  const kpiDualCost = hasDualCostDiff(totalsQuotaUsd, k.cost_usd);
 
   $('kpi-strip').innerHTML = `
     <div class="kpi-card">
@@ -989,6 +1033,7 @@ function renderKpiStrip(data) {
       <div class="kpi-value">${escapeHtml(formatUsd(k.cost_usd))}</div>
       <div class="kpi-sub">
         <span class="kpi-sub-item">按公开 API 阶段单价估算</span>
+        ${kpiDualCost ? `<span class="kpi-sub-item kpi-quota-note" title="按各模型扣额倍率折算后的配额等效总花费">配额等效 ${escapeHtml(formatUsd(totalsQuotaUsd))}</span>` : ''}
         ${unpriced > 0 ? `<span class="badge badge-amber">${escapeHtml(unpriced)} 次未定价</span>` : ''}
       </div>
     </div>
@@ -1047,6 +1092,8 @@ function donutArcCcw(cx, cy, r, startPct, endPct) {
 function buildMemberDetailHtml(m, color, memberSummary, is5h) {
   const status = m.status === 'over' || m.status === 'warning' ? m.status : 'ok';
   const usedOfAllow = Number(m.used_of_allowance_pct) || 0;
+  const usedQuotaUsd = m.used_quota_usd ?? m.used_cost_usd;
+  const dualDiff = hasDualCostDiff(usedQuotaUsd, m.raw_api_cost_usd);
   const remainUsd = Number.isFinite(Number(m.remaining_usd)) ? formatUsdCap(m.remaining_usd) : '—';
   const statusHtml = !m.has_synced
     ? '<span class="tone-stale"><strong>尚未同步</strong></span>'
@@ -1058,6 +1105,11 @@ function buildMemberDetailHtml(m, color, memberSummary, is5h) {
   const callsStr = memberSummary
     ? `${formatExactNumber(memberSummary.calls)} 次 · 缓存 ${formatPct(memberSummary.cache_hit_pct ?? 0)}`
     : (m.has_synced ? '已同步' : '暂无记录');
+  const costLabel = dualDiff ? '等效 / 预算' : '费用 / 预算';
+  const costVal = `${dualDiff ? '等效 ' : ''}${formatUsd(usedQuotaUsd)} / ${formatUsdCap(m.allowance_usd)}${is5h ? '/5h' : ''}`;
+  const rawRowHtml = dualDiff
+    ? `<span class="alloc-detail-k">1× API 账面</span><span class="alloc-detail-v is-muted" title="按公开 API 1× 菜单价估算的账面费用">${escapeHtml(formatUsd(m.raw_api_cost_usd))}</span>`
+    : '';
 
   return `
     <div class="alloc-detail-head">
@@ -1067,8 +1119,9 @@ function buildMemberDetailHtml(m, color, memberSummary, is5h) {
     <div class="alloc-detail-kv">
       <span class="alloc-detail-k">占整池比例</span>
       <span class="alloc-detail-v">${escapeHtml(formatPoolPct(m.used_pool_pct))}</span>
-      <span class="alloc-detail-k">费用 / 预算</span>
-      <span class="alloc-detail-v">${escapeHtml(formatUsd(m.used_cost_usd))} / ${escapeHtml(formatUsdCap(m.allowance_usd))}${is5h ? '/5h' : ''}</span>
+      <span class="alloc-detail-k">${escapeHtml(costLabel)}</span>
+      <span class="alloc-detail-v" title="${escapeHtml(dualDiff ? `配额等效 ${formatUsd(usedQuotaUsd)}（1× API 账面 ${formatUsd(m.raw_api_cost_usd)}）` : costVal)}">${escapeHtml(costVal)}</span>
+      ${rawRowHtml}
       <span class="alloc-detail-k">个人额度进度</span>
       <span class="alloc-detail-v">${escapeHtml(formatPct(usedOfAllow))}</span>
       <span class="alloc-detail-k">调用 / 缓存</span>
@@ -1081,7 +1134,7 @@ function buildMemberDetailHtml(m, color, memberSummary, is5h) {
   `;
 }
 
-function renderAllocPool(p, is5h, colorFor, memberById) {
+function renderAllocPool(p, is5h, colorFor, memberById, range) {
   const poolKey = p.pool_key || 'other';
   const poolName = p.pool_family || POOL_LABELS[poolKey] || poolKey;
   const members = Array.isArray(p.members) ? p.members : [];
@@ -1097,9 +1150,32 @@ function renderAllocPool(p, is5h, colorFor, memberById) {
 
   const officialUsed = p.official_used_pct != null && Number.isFinite(Number(p.official_used_pct)) ? Number(p.official_used_pct) : null;
   const attributed = Number(p.attributed_used_pct) || 0;
-  const unattributed = p.unattributed_used_pct != null && Number.isFinite(Number(p.unattributed_used_pct)) ? Math.max(0, Number(p.unattributed_used_pct)) : 0;
+  const isPartialRange = Boolean(p.is_partial_range)
+    || (!state.cycleId && ['today', '7d', '30d'].includes(range) && officialUsed == null);
+  const unattributed = !isPartialRange && p.unattributed_used_pct != null && Number.isFinite(Number(p.unattributed_used_pct))
+    ? Math.max(0, Number(p.unattributed_used_pct))
+    : 0;
   const effectiveUsed = officialUsed != null ? officialUsed : attributed;
   const remainingPct = Math.max(0, 100 - effectiveUsed);
+
+  const totalQuotaUsd = members.reduce((acc, m) => acc + (Number(m.used_quota_usd ?? m.used_cost_usd) || 0), 0);
+  const hasAnyRaw = members.some((m) => m.raw_api_cost_usd != null && Number.isFinite(Number(m.raw_api_cost_usd)));
+  const totalRawUsd = hasAnyRaw
+    ? members.reduce((acc, m) => acc + (Number(m.raw_api_cost_usd ?? m.used_cost_usd) || 0), 0)
+    : null;
+  const poolDualDiff = hasDualCostDiff(totalQuotaUsd, totalRawUsd);
+
+  const activeWeights = (Array.isArray(p.model_weights) ? p.model_weights : []).filter((w) => {
+    const mult = Number(w?.effective_multiplier);
+    return Number.isFinite(mult) && Math.abs(mult - 1) >= 0.05;
+  });
+  const weightBadgesHtml = activeWeights.map((w) => {
+    const label = String(w.model_label || w.series_key || '').trim() || '模型';
+    const srcKey = w.source === 'manual_override' || w.source === 'calibrated' ? w.source : 'default';
+    const meta = weightSourceMeta(srcKey);
+    const tip = `${label} 扣额倍率 ${formatMultiplier(w.effective_multiplier)}（${meta.label} · ${formatWeightAutoText(w)}）`;
+    return `<span class="weight-pill weight-${escapeHtml(srcKey)}" title="${escapeHtml(tip)}"><span class="weight-pill-name">${escapeHtml(label)}</span><strong>${escapeHtml(formatMultiplier(w.effective_multiplier))}</strong></span>`;
+  }).join('');
 
   // Build counter-clockwise Donut segments (scaled cleanly if total > 100%)
   const cx = 72;
@@ -1120,7 +1196,7 @@ function renderAllocPool(p, is5h, colorFor, memberById) {
     });
     if (w > 0.05) rawSegs.push({ kind: 'member', id: m.member_id, w, color, label: shortLbl });
   }
-  if (unattributed > 0.4) {
+  if (!isPartialRange && unattributed > 0.4) {
     const unattrUsd = Number.isFinite(cap) && cap > 0 ? formatUsdCap((cap * unattributed) / 100) : '—';
     const detailKey = `${poolKey}::__unattr`;
     state.allocDetails.set(detailKey, {
@@ -1146,27 +1222,34 @@ function renderAllocPool(p, is5h, colorFor, memberById) {
   const usedSum = rawSegs.reduce((acc, s) => acc + s.w, 0);
   const scale = usedSum > 100 ? 100 / usedSum : 1;
   const donutRem = Math.max(0, 100 - usedSum * scale);
-  if (donutRem > 0.2) {
+  if (!isPartialRange && donutRem > 0.2) {
     const remUsd = Number.isFinite(cap) && cap > 0 ? formatUsdCap((cap * remainingPct) / 100) : '—';
     const detailKey = `${poolKey}::__rem`;
+    const isArchivedNoSnap = officialUsed == null && Boolean(state.cycleId);
+    const remHead = isArchivedNoSnap ? '参考满池未占部分' : '整池剩余可用';
+    const remNote = officialUsed != null
+      ? '按共享池当前剩余快照实时计算。'
+      : isArchivedNoSnap
+        ? '已归档历史周期无实时官方快照，按已归因消耗占满池比例展示。'
+        : '暂无实时快照，按已归因消耗估算。';
     state.allocDetails.set(detailKey, {
       html: `
         <div class="alloc-detail-head">
-          <div class="alloc-detail-ident"><span class="dot" style="background: var(--status-green);" aria-hidden="true"></span>整池剩余可用</div>
+          <div class="alloc-detail-ident"><span class="dot" style="background: var(--status-green);" aria-hidden="true"></span>${escapeHtml(remHead)}</div>
         </div>
         <div class="alloc-detail-kv">
-          <span class="alloc-detail-k">剩余比例</span>
+          <span class="alloc-detail-k">${isArchivedNoSnap ? '未占比例' : '剩余比例'}</span>
           <span class="alloc-detail-v tone-green">${escapeHtml(formatPoolPct(remainingPct))}</span>
           <span class="alloc-detail-k">约合容量</span>
           <span class="alloc-detail-v">约 ${escapeHtml(remUsd)}</span>
         </div>
-        <div class="alloc-detail-note">${officialUsed == null ? '暂无实时快照，按已归因消耗估算。' : '按共享池当前剩余快照实时计算。'}</div>
+        <div class="alloc-detail-note">${escapeHtml(remNote)}</div>
       `,
       color: 'var(--status-green)',
       pctText: formatPoolPct(remainingPct),
-      labelText: '池子剩余',
+      labelText: isArchivedNoSnap ? '未占部分' : '池子剩余',
     });
-    rawSegs.push({ kind: 'rem', id: '__rem', w: donutRem, color: 'var(--track)', label: '池子剩余' });
+    rawSegs.push({ kind: 'rem', id: '__rem', w: donutRem, color: 'var(--track)', label: isArchivedNoSnap ? '未占部分' : '池子剩余' });
   }
 
   let cursor = 0;
@@ -1181,12 +1264,94 @@ function renderAllocPool(p, is5h, colorFor, memberById) {
       d="${d}" fill="none" stroke="${escapeHtml(seg.color)}" stroke-width="14" />`;
   }).join('');
 
-  const defaultCenterVal = officialUsed != null ? formatPoolPct(officialUsed) : formatPoolPct(attributed);
+  const defaultCenterVal = officialUsed != null
+    ? formatPoolPct(officialUsed)
+    : isPartialRange
+      ? formatUsdCap(totalQuotaUsd)
+      : formatPoolPct(attributed);
+  const defaultCenterLbl = officialUsed != null
+    ? '整池已用'
+    : isPartialRange
+      ? '时段等效'
+      : state.cycleId
+        ? '已归因汇总'
+        : '已归因估算';
+
+  const officialHeaderHtml = officialUsed != null
+    ? `<span class="alloc-official">整池已用 <strong class="tnum">${escapeHtml(formatPoolPct(officialUsed))}</strong></span>`
+    : isPartialRange
+      ? '<span class="alloc-official is-partial" title="官方配额仅按整周或 5 小时窗口统计，局部时段不对照官方总池剩余">局部时段（无官方总池对照）</span>'
+      : state.cycleId
+        ? `<span class="alloc-official">历史周期 · 已归因 <strong class="tnum">${escapeHtml(formatPoolPct(attributed))}</strong></span>`
+        : '<span class="alloc-official">整池快照待上报</span>';
+
+  const infoGridHtml = isPartialRange
+    ? `
+      <div class="alloc-stat-box">
+        <span class="alloc-stat-lbl">时段等效已用</span>
+        <span class="alloc-stat-val">${escapeHtml(formatUsd(totalQuotaUsd))}</span>
+        ${poolDualDiff ? `<span class="alloc-stat-sub" title="按公开 API 1× 单价估算的账面合计">账面 ${escapeHtml(formatUsd(totalRawUsd))}</span>` : ''}
+      </div>
+      <div class="alloc-stat-box">
+        <span class="alloc-stat-lbl">折合周满池</span>
+        <span class="alloc-stat-val">${escapeHtml(formatPoolPct(attributed))}</span>
+      </div>
+      <div class="alloc-stat-box">
+        <span class="alloc-stat-lbl">官方总池对照</span>
+        <span class="alloc-stat-val is-note" title="官方配额仅提供整周与 5 小时窗口，局部时段不做跨口径对比">局部时段无对照</span>
+      </div>
+      <div class="alloc-stat-box">
+        <span class="alloc-stat-lbl">参考周满池</span>
+        <span class="alloc-stat-val">${escapeHtml(formatUsdCap(cap))}</span>
+      </div>
+    `
+    : officialUsed == null
+      ? `
+        <div class="alloc-stat-box">
+          <span class="alloc-stat-lbl">已归因消耗</span>
+          <span class="alloc-stat-val">${escapeHtml(formatPoolPct(attributed))}</span>
+          ${poolDualDiff ? `<span class="alloc-stat-sub" title="配额等效 ${escapeHtml(formatUsd(totalQuotaUsd))}（账面 ${escapeHtml(formatUsd(totalRawUsd))}）">等效 ${escapeHtml(formatUsdCap(totalQuotaUsd))} · 账面 ${escapeHtml(formatUsdCap(totalRawUsd))}</span>` : ''}
+        </div>
+        <div class="alloc-stat-box">
+          <span class="alloc-stat-lbl">待接入差额</span>
+          <span class="alloc-stat-val is-note">${escapeHtml(state.cycleId ? '历史无快照' : '待快照同步')}</span>
+        </div>
+        <div class="alloc-stat-box">
+          <span class="alloc-stat-lbl">池子剩余</span>
+          <span class="alloc-stat-val is-note">${escapeHtml(state.cycleId ? '周期已结束' : '待快照同步')}</span>
+        </div>
+        <div class="alloc-stat-box">
+          <span class="alloc-stat-lbl">等效满池</span>
+          <span class="alloc-stat-val">${escapeHtml(formatUsdCap(cap))}</span>
+        </div>
+      `
+      : `
+        <div class="alloc-stat-box">
+          <span class="alloc-stat-lbl">已归因消耗</span>
+          <span class="alloc-stat-val">${escapeHtml(formatPoolPct(attributed))}</span>
+          ${poolDualDiff ? `<span class="alloc-stat-sub" title="配额等效 ${escapeHtml(formatUsd(totalQuotaUsd))}（账面 ${escapeHtml(formatUsd(totalRawUsd))}）">等效 ${escapeHtml(formatUsdCap(totalQuotaUsd))} · 账面 ${escapeHtml(formatUsdCap(totalRawUsd))}</span>` : ''}
+        </div>
+        <div class="alloc-stat-box">
+          <span class="alloc-stat-lbl">待接入差额</span>
+          <span class="alloc-stat-val">${escapeHtml(formatPoolPct(unattributed))}</span>
+        </div>
+        <div class="alloc-stat-box">
+          <span class="alloc-stat-lbl">池子剩余</span>
+          <span class="alloc-stat-val tone-green">${escapeHtml(formatPoolPct(remainingPct))}</span>
+        </div>
+        <div class="alloc-stat-box">
+          <span class="alloc-stat-lbl">等效满池</span>
+          <span class="alloc-stat-val">${escapeHtml(formatUsdCap(cap))}</span>
+        </div>
+      `;
+
   const bulletRows = members.length ? members.map((m) => {
     const color = colorFor(m);
     const status = m.status === 'over' || m.status === 'warning' ? m.status : 'ok';
     const tone = ALLOC_STATUS_TONE[status];
     const usedOfAllow = Number(m.used_of_allowance_pct) || 0;
+    const usedQuotaUsd = m.used_quota_usd ?? m.used_cost_usd;
+    const dualDiff = hasDualCostDiff(usedQuotaUsd, m.raw_api_cost_usd);
     const barW = Math.min(100, (usedOfAllow / BULLET_MAX_SCALE) * 100);
     const barCls = status === 'over' ? ' is-over' : status === 'warning' ? ' is-warning' : '';
     const pillCls = !m.has_synced ? 'tone-stale' : `tone-${tone}`;
@@ -1200,6 +1365,9 @@ function renderAllocPool(p, is5h, colorFor, memberById) {
             ? `${formatPct(usedOfAllow)} 预警`
             : formatPct(usedOfAllow);
     const ariaLabel = `${parseIdentity(m.display_name).full} 个人配额已用 ${formatPct(usedOfAllow)}`;
+    const usdHtml = dualDiff
+      ? `<span class="bullet-usd" title="${escapeHtml(`配额等效 ${formatUsd(usedQuotaUsd)}（1× API 账面 ${formatUsd(m.raw_api_cost_usd)}） / 预算 ${formatUsdCap(m.allowance_usd)}`)}">等效 ${escapeHtml(formatUsdCap(usedQuotaUsd))}<span class="bullet-raw">（账面 ${escapeHtml(formatUsdCap(m.raw_api_cost_usd))}）</span> / ${escapeHtml(formatUsdCap(m.allowance_usd))}</span>`
+      : `<span class="bullet-usd">${escapeHtml(formatUsd(usedQuotaUsd))} / ${escapeHtml(formatUsdCap(m.allowance_usd))}</span>`;
 
     return `
       <div class="bullet-row is-${status}" tabindex="0" data-pool="${escapeHtml(poolKey)}" data-member="${escapeHtml(m.member_id)}">
@@ -1210,7 +1378,7 @@ function renderAllocPool(p, is5h, colorFor, memberById) {
             <span class="share-pill" title="配额份额 ${escapeHtml(formatShares(m.quota_shares))} · 满池上限 ${escapeHtml(formatPct(m.allowance_pool_pct))}">${escapeHtml(formatShares(m.quota_shares))}·${escapeHtml(formatPct(m.allowance_pool_pct))}</span>
           </div>
           <div class="bullet-meta">
-            <span class="bullet-usd">${escapeHtml(formatUsd(m.used_cost_usd))} / ${escapeHtml(formatUsdCap(m.allowance_usd))}</span>
+            ${usdHtml}
             <span class="bullet-pill ${pillCls}">${escapeHtml(pillText)}</span>
           </div>
         </div>
@@ -1232,13 +1400,14 @@ function renderAllocPool(p, is5h, colorFor, memberById) {
           <span class="pool-mark pool-mark-sm" aria-hidden="true">${escapeHtml(POOL_MARKS[poolKey] || '·')}</span>
           <h3 class="alloc-pool-name">${escapeHtml(poolName)}</h3>
           <span class="cap-pill cap-${escapeHtml(src)}" title="${escapeHtml(capTitleParts.join(' · '))}">满池 <strong>${escapeHtml(formatUsdCap(cap))}</strong>${is5h ? '/5h' : '/周'} · ${escapeHtml(srcLabel)}</span>
+          ${weightBadgesHtml}
         </div>
-        <span class="alloc-official">${officialUsed != null ? `整池已用 <strong class="tnum">${escapeHtml(formatPoolPct(officialUsed))}</strong>` : '整池用量未知'}</span>
+        ${officialHeaderHtml}
       </div>
 
       <div class="alloc-visual-row">
         <div class="donut-wrap">
-          <svg width="144" height="144" viewBox="0 0 144 144" class="donut-svg" data-pool="${escapeHtml(poolKey)}" data-default-val="${escapeHtml(defaultCenterVal)}" data-default-lbl="整池已用">
+          <svg width="144" height="144" viewBox="0 0 144 144" class="donut-svg" data-pool="${escapeHtml(poolKey)}" data-default-val="${escapeHtml(defaultCenterVal)}" data-default-lbl="${escapeHtml(defaultCenterLbl)}">
             <defs>
               <pattern id="${patId}" width="6" height="6" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
                 <rect width="6" height="6" fill="var(--status-stale-bg)" />
@@ -1248,29 +1417,14 @@ function renderAllocPool(p, is5h, colorFor, memberById) {
             <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--track)" stroke-width="14" />
             ${slicesHtml}
             <text class="donut-center-val" x="${cx}" y="${cy - 2}" text-anchor="middle">${escapeHtml(defaultCenterVal)}</text>
-            <text class="donut-center-lbl" x="${cx}" y="${cy + 16}" text-anchor="middle">整池已用</text>
+            <text class="donut-center-lbl" x="${cx}" y="${cy + 16}" text-anchor="middle">${escapeHtml(defaultCenterLbl)}</text>
           </svg>
           <span class="donut-hint">悬停分段 · 右侧显明细</span>
         </div>
 
         <div class="alloc-info-slot">
           <div class="alloc-info-grid" data-info-default>
-            <div class="alloc-stat-box">
-              <span class="alloc-stat-lbl">已归因消耗</span>
-              <span class="alloc-stat-val">${escapeHtml(formatPoolPct(attributed))}</span>
-            </div>
-            <div class="alloc-stat-box">
-              <span class="alloc-stat-lbl">待接入差额</span>
-              <span class="alloc-stat-val">${escapeHtml(formatPoolPct(unattributed))}</span>
-            </div>
-            <div class="alloc-stat-box">
-              <span class="alloc-stat-lbl">池子剩余</span>
-              <span class="alloc-stat-val tone-green">${escapeHtml(formatPoolPct(remainingPct))}</span>
-            </div>
-            <div class="alloc-stat-box">
-              <span class="alloc-stat-lbl">等效满池</span>
-              <span class="alloc-stat-val">${escapeHtml(formatUsdCap(cap))}</span>
-            </div>
+            ${infoGridHtml}
           </div>
           <div class="alloc-detail-card hidden" data-info-detail></div>
         </div>
@@ -1317,8 +1471,17 @@ function renderAllocation(data) {
   }
 
   const is5h = qa.window === '5h';
-  $('allocation-window-badge').textContent = is5h ? '5 小时窗口' : '周额度';
-  $('allocation-subtitle').textContent = `按配额份额划分${is5h ? ' 5 小时' : '周'}满池额度 · 悬停甜甜圈分段或下方成员行查看实时明细`;
+  const range = qa.range || state.range;
+  const hasPartial = qa.pools.some((p) => p.is_partial_range)
+    || (!state.cycleId && ['today', '7d', '30d'].includes(range) && qa.pools.every((p) => p.official_used_pct == null));
+  if (hasPartial) {
+    const rangeLbl = { today: '今天', '7d': '近 7 天', '30d': '近 30 天' }[range] || '局部时段';
+    $('allocation-window-badge').textContent = `${rangeLbl} · 局部时段`;
+    $('allocation-subtitle').textContent = '局部时间段用量统计（以周满池为参考刻度，不与官方总池剩余直接对照）· 悬停甜甜圈或成员行查看明细';
+  } else {
+    $('allocation-window-badge').textContent = is5h ? '5 小时窗口' : '周额度';
+    $('allocation-subtitle').textContent = `按配额份额划分${is5h ? ' 5 小时' : '周'}满池额度 · 悬停甜甜圈分段或下方成员行查看实时明细`;
+  }
   const sharesBadge = $('allocation-shares-badge');
   sharesBadge.textContent = `总份额 ${formatShares(qa.total_shares)}`;
   sharesBadge.classList.toggle('hidden', !Number.isFinite(Number(qa.total_shares)));
@@ -1329,7 +1492,7 @@ function renderAllocation(data) {
   const colorFor = (m) => colorById.get(m.member_id) || safeColor(m.avatar_color, FALLBACK_COLORS[colorById.size % FALLBACK_COLORS.length]);
 
   host.classList.toggle('is-single', qa.pools.length <= 1);
-  host.innerHTML = qa.pools.map((p) => renderAllocPool(p, is5h, colorFor, memberById)).join('');
+  host.innerHTML = qa.pools.map((p) => renderAllocPool(p, is5h, colorFor, memberById, range)).join('');
 }
 
 function activatePoolDetail(card, sliceId) {
@@ -1518,11 +1681,31 @@ function renderModelsTable(data) {
     const topMember = m.top_member_name
       ? `<span class="sub-member">${dotHtml(memberColors.get(m.top_member_id) || '#64748b')}${memberNameHtml(m.top_member_name, { compact: true })}</span>`
       : '';
+    const qMul = m.quota_multiplier != null && Number.isFinite(Number(m.quota_multiplier))
+      ? Number(m.quota_multiplier)
+      : null;
+    const hasNonUnitMul = qMul != null && Math.abs(qMul - 1) >= 0.05;
+    const multBadge = hasNonUnitMul
+      ? `<span class="badge badge-mult" title="该模型配额扣点约为公开 API 单价的 ${escapeHtml(formatMultiplier(qMul))}">${escapeHtml(formatMultiplier(qMul))} 配额</span>`
+      : '';
+    const qCost = m.quota_cost_usd != null && Number.isFinite(Number(m.quota_cost_usd))
+      ? Number(m.quota_cost_usd)
+      : null;
+    const hasDualCost = hasDualCostDiff(qCost, m.cost_usd);
+    const costTitle = hasDualCost
+      ? `1× API 账面 ${formatUsd(m.cost_usd)} · 配额等效 ${formatUsd(qCost)}${hasNonUnitMul ? `（${formatMultiplier(qMul)} 倍率）` : ''}`
+      : '';
+    const quotaCostSub = hasDualCost
+      ? `<span class="sub-num sub-quota" title="按当前模型扣额倍率折算的配额等效费用">等效 ${escapeHtml(formatUsd(qCost))}</span>`
+      : '';
 
     return `
       <tr>
         <td class="col-model">
-          <div class="model-primary" title="${escapeHtml(m.model_short || m.model_id)}">${escapeHtml(m.model_short || m.model_id)}</div>
+          <div class="model-primary-row">
+            <span class="model-primary" title="${escapeHtml(m.model_short || m.model_id)}">${escapeHtml(m.model_short || m.model_id)}</span>
+            ${multBadge}
+          </div>
           <div class="model-secondary" title="${escapeHtml(m.model_id)}">${escapeHtml(m.model_id)}</div>
           ${tokenBarHtml(m.input_tokens, m.cache_read_tokens, m.output_tokens, 'tok-bar-sm')}
         </td>
@@ -1537,8 +1720,9 @@ function renderModelsTable(data) {
           ${escapeHtml(formatCompactTokens(m.output_tokens))}
           ${thinkNote}
         </td>
-        <td class="num td-cost">
+        <td class="num td-cost"${costTitle ? ` title="${escapeHtml(costTitle)}"` : ''}>
           <strong>${escapeHtml(formatUsd(m.cost_usd))}</strong>
+          ${quotaCostSub}
           <span class="sub-num">${escapeHtml(formatPct(m.cost_share_pct ?? 0))}</span>
         </td>
       </tr>
@@ -1991,6 +2175,7 @@ function renderAdminAll() {
   renderSharesEditor();
   renderAdminMembers();
   renderCapacityEditor();
+  renderModelWeightsEditor();
   renderSettingsForm();
 }
 
@@ -2484,6 +2669,224 @@ async function submitCapacity(form, { clear = false } = {}) {
   }
 }
 
+/* ---------- Tab 3 (bottom): model quota weights ---------- */
+
+function parseOverrideMultiplier(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) && n >= WEIGHT_MIN && n <= WEIGHT_MAX ? n : NaN;
+}
+
+function renderModelWeightsEditor() {
+  const host = $('admin-weights-list');
+  const actions = $('admin-weights-actions');
+  const errEl = $('admin-weights-error');
+  if (errEl) errEl.classList.add('hidden');
+  const weights = Array.isArray(state.admin.overview?.model_weights) ? state.admin.overview.model_weights : [];
+  if (!weights.length) {
+    host.innerHTML = `
+      <div class="empty-state">
+        <strong>暂未发现模型倍率记录</strong>
+        采集器上报各池模型用量或 usage-monitor 倍率校准数据后，这里会自动展示并支持手动锁定。
+      </div>
+    `;
+    actions?.classList.add('hidden');
+    return;
+  }
+
+  actions?.classList.remove('hidden');
+  const byPool = new Map();
+  for (const w of weights) {
+    const pk = String(w.pool_key || 'other');
+    if (!byPool.has(pk)) byPool.set(pk, []);
+    byPool.get(pk).push(w);
+  }
+  const poolKeys = [...byPool.keys()].sort((a, b) => (POOL_ORDER[a] ?? 9) - (POOL_ORDER[b] ?? 9));
+
+  host.innerHTML = poolKeys.map((poolKey) => {
+    const items = byPool.get(poolKey) || [];
+    const poolName = POOL_LABELS[poolKey] || poolKey;
+    const rowsHtml = items.map((w, idx) => {
+      const label = String(w.model_label || w.series_key || '未命名系列');
+      const seriesKey = String(w.series_key || '');
+      const srcMeta = weightSourceMeta(w.source);
+      const effText = formatMultiplier(w.effective_multiplier ?? 1);
+      const autoText = formatWeightAutoText(w);
+      const obsTitle = isPositiveMs(w.auto_observed_at_ms)
+        ? `最近同步 ${formatUtc8DateTime(w.auto_observed_at_ms)}`
+        : '';
+      const hasOverride = w.override_multiplier != null && Number.isFinite(Number(w.override_multiplier));
+      const inputId = `weight-${escapeHtml(poolKey)}-${idx}`;
+      return `
+        <div class="weight-row"
+          data-pool-key="${escapeHtml(poolKey)}"
+          data-series-key="${escapeHtml(seriesKey)}"
+          data-model-label="${escapeHtml(label)}"
+          data-has-override="${hasOverride ? '1' : '0'}">
+          <div class="weight-info">
+            <div class="weight-title-row">
+              <span class="weight-label" title="${escapeHtml(`${label}${seriesKey && seriesKey !== label ? ` (${seriesKey})` : ''}`)}">${escapeHtml(label)}</span>
+              <span class="badge cap-badge ${escapeHtml(srcMeta.cls)}">${escapeHtml(srcMeta.label)}</span>
+              <span class="weight-eff tnum">生效 ${escapeHtml(effText)}</span>
+            </div>
+            <div class="weight-auto-meta tnum"${obsTitle ? ` title="${escapeHtml(obsTitle)}"` : ''}>${escapeHtml(autoText)}</div>
+          </div>
+          <div class="weight-controls">
+            <div class="weight-input-wrap">
+              <input
+                id="${inputId}"
+                type="number"
+                class="text-input weight-input tnum"
+                min="${WEIGHT_MIN}"
+                max="${WEIGHT_MAX}"
+                step="any"
+                inputmode="decimal"
+                placeholder="自动"
+                value="${hasOverride ? escapeHtml(w.override_multiplier) : ''}"
+                aria-label="${escapeHtml(`${label} 手动锁定倍率（留空即自动）`)}"
+              >
+              <span class="weight-unit" aria-hidden="true">×</span>
+            </div>
+            <button type="button" class="btn btn-ghost btn-xs weight-reset-btn" data-action="reset-weight" ${hasOverride ? '' : 'disabled'} title="清除手动锁定，恢复自动校准">恢复自动</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    return `
+      <div class="weights-pool-card pool-${escapeHtml(poolKey)}">
+        <div class="weights-pool-head">
+          <span class="pool-mark pool-mark-sm" aria-hidden="true">${escapeHtml(POOL_MARKS[poolKey] || '·')}</span>
+          <h4 class="weights-pool-name">${escapeHtml(poolName)}</h4>
+          <span class="weights-pool-count tnum">${escapeHtml(items.length)} 个系列</span>
+        </div>
+        <div class="weights-rows">${rowsHtml}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function submitModelWeights(ev) {
+  ev.preventDefault();
+  const errEl = $('admin-weights-error');
+  errEl.classList.add('hidden');
+  const rows = Array.from(document.querySelectorAll('#admin-weights-list .weight-row'));
+  if (!rows.length) return;
+
+  const items = [];
+  let hasInvalid = false;
+  for (const row of rows) {
+    const input = row.querySelector('.weight-input');
+    const parsed = parseOverrideMultiplier(input?.value);
+    const invalid = Number.isNaN(parsed);
+    row.classList.toggle('is-invalid', invalid);
+    if (invalid) {
+      hasInvalid = true;
+      continue;
+    }
+    items.push({
+      pool_key: row.dataset.poolKey,
+      series_key: row.dataset.seriesKey,
+      model_label: row.dataset.modelLabel,
+      override_multiplier: parsed,
+    });
+  }
+  if (hasInvalid) {
+    errEl.textContent = `手动锁定倍率需在 ${WEIGHT_MIN} – ${WEIGHT_MAX} 之间，留空表示恢复自动校准。`;
+    errEl.classList.remove('hidden');
+    return;
+  }
+
+  const form = $('admin-weights-form');
+  const saveBtn = $('admin-weights-save-btn');
+  const buttons = form.querySelectorAll('button');
+  buttons.forEach((b) => { b.disabled = true; });
+  if (saveBtn) saveBtn.textContent = '保存中…';
+  try {
+    const res = await apiFetch('/api/v1/admin/model-weights', {
+      method: 'PUT',
+      body: JSON.stringify({ items }),
+    });
+    if (Array.isArray(res?.model_weights) && state.admin.overview) {
+      state.admin.overview.model_weights = res.model_weights;
+    }
+    renderModelWeightsEditor();
+    showToast('模型扣额倍率已保存，看板已刷新', 'success');
+    fetchDashboardSummary({ silent: true });
+  } catch (err) {
+    if (!handleManageError(err, '保存模型倍率失败')) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+    form.querySelectorAll('.weight-row').forEach((row) => {
+      const resetBtn = row.querySelector('[data-action="reset-weight"]');
+      const inp = row.querySelector('.weight-input');
+      if (resetBtn) resetBtn.disabled = row.dataset.hasOverride !== '1' && String(inp?.value ?? '').trim() === '';
+    });
+  } finally {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '保存倍率';
+    }
+  }
+}
+
+async function resetSingleModelWeight(row, btn) {
+  if (!row) return;
+  const errEl = $('admin-weights-error');
+  errEl.classList.add('hidden');
+  const input = row.querySelector('.weight-input');
+  const label = row.dataset.modelLabel || row.dataset.seriesKey || '该模型';
+
+  // If no saved override on server, just clear unsaved input locally
+  if (row.dataset.hasOverride !== '1') {
+    if (input) input.value = '';
+    row.classList.remove('is-invalid');
+    if (btn) btn.disabled = true;
+    return;
+  }
+
+  const form = $('admin-weights-form');
+  const saveBtn = $('admin-weights-save-btn');
+  const buttons = form.querySelectorAll('button');
+  buttons.forEach((b) => { b.disabled = true; });
+  const origText = btn?.textContent || '恢复自动';
+  if (btn) btn.textContent = '恢复中…';
+  try {
+    const res = await apiFetch('/api/v1/admin/model-weights', {
+      method: 'PUT',
+      body: JSON.stringify({
+        items: [{
+          pool_key: row.dataset.poolKey,
+          series_key: row.dataset.seriesKey,
+          model_label: label,
+          override_multiplier: null,
+        }],
+      }),
+    });
+    if (Array.isArray(res?.model_weights) && state.admin.overview) {
+      state.admin.overview.model_weights = res.model_weights;
+    }
+    renderModelWeightsEditor();
+    showToast(`已将「${label}」恢复为自动校准`, 'success');
+    fetchDashboardSummary({ silent: true });
+  } catch (err) {
+    if (!handleManageError(err, '恢复自动倍率失败')) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+    form.querySelectorAll('.weight-row').forEach((r) => {
+      const resetBtn = r.querySelector('[data-action="reset-weight"]');
+      const inp = r.querySelector('.weight-input');
+      if (resetBtn) resetBtn.disabled = r.dataset.hasOverride !== '1' && String(inp?.value ?? '').trim() === '';
+    });
+    if (btn) btn.textContent = origText;
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
 /* ---------- Tab 4: settings ---------- */
 
 function renderSettingsForm() {
@@ -2637,7 +3040,7 @@ function bindAdminEvents() {
     if (btn) copyFromField(btn);
   });
 
-  // Tab 3: capacity
+  // Tab 3: capacity & model weights
   const capList = $('admin-capacity-list');
   capList.addEventListener('submit', (ev) => {
     const form = ev.target.closest('.capacity-card');
@@ -2648,6 +3051,25 @@ function bindAdminEvents() {
   capList.addEventListener('click', (ev) => {
     const btn = ev.target.closest('[data-action="clear"]');
     if (btn) submitCapacity(btn.closest('.capacity-card'), { clear: true });
+  });
+
+  const weightsForm = $('admin-weights-form');
+  weightsForm.addEventListener('submit', submitModelWeights);
+  const weightsList = $('admin-weights-list');
+  weightsList.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-action="reset-weight"]');
+    if (btn) resetSingleModelWeight(btn.closest('.weight-row'), btn);
+  });
+  weightsList.addEventListener('input', (ev) => {
+    if (!ev.target.classList.contains('weight-input')) return;
+    const row = ev.target.closest('.weight-row');
+    if (!row) return;
+    row.classList.remove('is-invalid');
+    $('admin-weights-error').classList.add('hidden');
+    const resetBtn = row.querySelector('[data-action="reset-weight"]');
+    if (resetBtn) {
+      resetBtn.disabled = row.dataset.hasOverride !== '1' && ev.target.value.trim() === '';
+    }
   });
 
   // Tab 4: settings

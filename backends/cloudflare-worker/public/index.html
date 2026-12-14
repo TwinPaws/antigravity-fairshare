@@ -369,7 +369,7 @@
       <div class="tabs" id="admin-tabs" role="tablist" aria-label="管理分类">
         <button type="button" class="tab-btn active" role="tab" id="admin-tab-shares" data-tab="shares" aria-controls="admin-panel-shares" aria-selected="true" tabindex="0">配额份额</button>
         <button type="button" class="tab-btn" role="tab" id="admin-tab-members" data-tab="members" aria-controls="admin-panel-members" aria-selected="false" tabindex="-1">成员与 Token</button>
-        <button type="button" class="tab-btn" role="tab" id="admin-tab-capacity" data-tab="capacity" aria-controls="admin-panel-capacity" aria-selected="false" tabindex="-1">满池容量</button>
+        <button type="button" class="tab-btn" role="tab" id="admin-tab-capacity" data-tab="capacity" aria-controls="admin-panel-capacity" aria-selected="false" tabindex="-1">容量与倍率</button>
         <button type="button" class="tab-btn" role="tab" id="admin-tab-settings" data-tab="settings" aria-controls="admin-panel-settings" aria-selected="false" tabindex="-1">周期与起算</button>
       </div>
 
@@ -450,10 +450,26 @@
         <div id="admin-members-list" class="admin-members-list"></div>
       </section>
 
-      <!-- Tab 3: Pool capacity -->
+      <!-- Tab 3: Pool capacity & model quota weights -->
       <section id="admin-panel-capacity" class="tab-panel hidden" role="tabpanel" aria-labelledby="admin-tab-capacity">
         <p class="panel-hint">等效满池容量（USD）用于把估算费用换算成「占满池百分比」。优先级：手动覆写 › 自动校准 › 默认基准。输入框留空表示不覆写。</p>
         <div id="admin-capacity-list" class="capacity-list"></div>
+
+        <hr class="modal-divider admin-subdivider">
+
+        <div class="weights-section" aria-labelledby="admin-weights-title">
+          <div class="weights-section-head">
+            <h3 id="admin-weights-title" class="weights-section-title">模型扣额倍率（自动同步 usage-monitor）</h3>
+            <p class="panel-hint">自动同步各设备实测的不同模型扣额倍数（如 Carbon 3×）。输入框留空表示跟随自动校准，填写 0.1–20 可手动锁定。</p>
+          </div>
+          <form id="admin-weights-form" class="weights-form" novalidate>
+            <div id="admin-weights-error" class="form-error hidden" role="alert"></div>
+            <div id="admin-weights-list" class="weights-list"></div>
+            <div id="admin-weights-actions" class="modal-actions hidden">
+              <button type="submit" id="admin-weights-save-btn" class="btn btn-primary btn-sm">保存倍率</button>
+            </div>
+          </form>
+        </div>
       </section>
 
       <!-- Tab 4: Settings -->
