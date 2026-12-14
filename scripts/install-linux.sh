@@ -20,6 +20,8 @@ ACCOUNTS=""
 DEVICE_LABEL=""
 TRACKING_START_AT="2026-12-10T00:00:00+08:00"
 CONFIG_PATH=""
+AUTO_UPDATE=0
+AUTO_UPDATE_REPO=""
 
 info() { printf '\033[36m[INFO]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m[ OK ]\033[0m %s\n' "$*"; }
@@ -37,6 +39,8 @@ while [[ $# -gt 0 ]]; do
     --interval-min)      INTERVAL_MIN="$2"; shift 2 ;;
     --jitter)            JITTER_SEC="$2"; shift 2 ;;
     --backfill)          BACKFILL_DAYS="$2"; shift 2 ;;
+    --auto-update)       AUTO_UPDATE=1; shift ;;
+    --auto-update-repo)  AUTO_UPDATE_REPO="$2"; shift 2 ;;
     --force-cron)        FORCE_CRON=1; shift ;;
     --skip-backfill)     SKIP_BACKFILL=1; shift ;;
     --skip-doctor)       SKIP_DOCTOR=1; shift ;;
@@ -54,6 +58,8 @@ while [[ $# -gt 0 ]]; do
   --interval-min <min>       定时采集间隔分钟数（默认 10）
   --jitter <sec>             随机抖动秒数（默认 30）
   --backfill <days>          首次历史回填天数（默认 30）
+  --auto-update              非交互模式下默认开启后台静默自动更新
+  --auto-update-repo <o/r>   指定后台自动更新绑定的 GitHub 仓库（owner/repo）
   --force-cron               强制使用 crontab 而不是 systemd --user
   --skip-backfill            跳过首次回填
   --skip-doctor              跳过环境自检
@@ -100,6 +106,30 @@ default_linux_hostname() {
   printf '%s' "${name}"
 }
 
+probe_health_release_repo() {
+  local ep="$1"
+  [[ -n "${ep}" ]] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  local health_json=""
+  health_json="$(curl -fsSL --max-time 5 -A "agy-family-installer/1.4.1" -- "${ep%/}/api/v1/health" 2>/dev/null || true)"
+  [[ -n "${health_json}" ]] || return 0
+  printf '%s' "${health_json}" | "${NODE_BIN}" --no-warnings -e '
+    const fs = require("node:fs");
+    try {
+      const data = JSON.parse(fs.readFileSync(0, "utf8"));
+      const u = String(data.release_download_url || "").trim();
+      const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:\/|$)/i.exec(u);
+      if (m) {
+        const repo = m[1].replace(/\.git$/i, "");
+        const parts = repo.split("/");
+        if (parts.length === 2 && parts[0] !== "." && parts[0] !== ".." && parts[1] !== "." && parts[1] !== ".." && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+          process.stdout.write(repo);
+        }
+      }
+    } catch {}
+  ' 2>/dev/null || true
+}
+
 write_config_json() {
   local out_path="$1"
   local endpoint_val="$2"
@@ -107,6 +137,8 @@ write_config_json() {
   local accounts_val="$4"
   local label_val="$5"
   local start_val="$6"
+  local auto_update_val="${7:-0}"
+  local auto_update_repo_val="${8:-}"
 
   mkdir -p "$(dirname "${out_path}")"
   AGY_GEN_ENDPOINT="${endpoint_val%/}" \
@@ -114,6 +146,8 @@ write_config_json() {
   AGY_GEN_ACCOUNTS="${accounts_val}" \
   AGY_GEN_LABEL="${label_val}" \
   AGY_GEN_START="${start_val}" \
+  AGY_GEN_AUTO_UPDATE="${auto_update_val}" \
+  AGY_GEN_AUTO_UPDATE_REPO="${auto_update_repo_val}" \
   AGY_GEN_PATH="${out_path}" \
   "${NODE_BIN}" --no-warnings -e '
     const fs = require("node:fs");
@@ -122,6 +156,7 @@ write_config_json() {
       .split(/[,;\s]+/)
       .map(s => s.trim().toLowerCase())
       .filter(s => s && !seen.has(s) && seen.add(s));
+    const repoVal = (process.env.AGY_GEN_AUTO_UPDATE_REPO || "").trim();
     const cfg = {
       endpoint: process.env.AGY_GEN_ENDPOINT,
       token: process.env.AGY_GEN_TOKEN.trim(),
@@ -133,7 +168,9 @@ write_config_json() {
       source: "auto",
       copyDb: false,
       ephemeral: false,
-      proxy: null
+      proxy: null,
+      autoUpdate: process.env.AGY_GEN_AUTO_UPDATE === "1",
+      autoUpdateRepo: repoVal ? repoVal : null
     };
     fs.writeFileSync(process.env.AGY_GEN_PATH, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
   '
@@ -202,7 +239,7 @@ run_interactive_wizard() {
   if ! is_valid_endpoint "${ENDPOINT}"; then
     ENDPOINT=""
     echo ""
-    info "步骤 1/4：输入管理员提供的家庭看板服务地址（仅允许 https:// 或本机 loopback）"
+    info "步骤 1/5：输入管理员提供的家庭看板服务地址（仅允许 https:// 或本机 loopback）"
     while ! is_valid_endpoint "${ENDPOINT}"; do
       local raw_ep=""
       printf '请输入看板地址: '
@@ -227,7 +264,7 @@ run_interactive_wizard() {
   # Step 2: Discover local accounts
   if [[ -z "${ACCOUNTS}" ]]; then
     echo ""
-    info "步骤 2/4：正在自动扫描本机 usage-monitor 中的 Google 账号..."
+    info "步骤 2/5：正在自动扫描本机 usage-monitor 中的 Google 账号..."
     local detected=()
     local line=""
     while IFS= read -r line; do
@@ -301,7 +338,7 @@ run_interactive_wizard() {
   # Step 2: Member Token
   if [[ -z "${TOKEN}" ]]; then
     echo ""
-    info "步骤 3/4：粘贴管理员发给你的个人采集 Token"
+    info "步骤 3/5：粘贴管理员发给你的个人采集 Token"
     while [[ -z "${TOKEN}" ]]; do
       local raw_tok=""
       printf '请粘贴个人 Token: '
@@ -323,7 +360,7 @@ run_interactive_wizard() {
     local default_host
     default_host="$(default_linux_hostname)"
     echo ""
-    info "步骤 4/4：设置本机设备名称（看板展示用）"
+    info "步骤 4/5：设置本机设备名称（看板展示用）"
     echo "  （多设备提示：如同时在多台电脑使用，可输入如 '公司电脑' 或 '家里工作站' 方便区分）"
     local raw_label=""
     printf '请输入设备名称（直接回车默认: %s）: ' "${default_host}"
@@ -331,6 +368,40 @@ run_interactive_wizard() {
     raw_label="$(printf '%s' "${raw_label}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
     DEVICE_LABEL="${raw_label:-${default_host}}"
     ok "设备名称: ${DEVICE_LABEL}"
+  fi
+
+  # Step 5: Silent Auto-Update setting
+  local detected_repo="${AUTO_UPDATE_REPO}"
+  if [[ -z "${detected_repo}" ]]; then
+    detected_repo="$(probe_health_release_repo "${ENDPOINT}")"
+  fi
+  if [[ "${AUTO_UPDATE}" -eq 1 ]]; then
+    AUTO_UPDATE_REPO="${detected_repo}"
+  else
+    echo ""
+    info "步骤 5/5：后台静默自动更新设置（推荐开启）"
+    echo "  开启后，新版本经云端 SHA-256 校验通过将在后台自动静默升级（零弹窗）"
+    if [[ -n "${detected_repo}" ]]; then
+      echo "  自动绑定官方仓库：${detected_repo}"
+    fi
+    local raw_au=""
+    printf '是否开启后台静默自动更新？[Y/n]（直接按回车 = 开启）: '
+    IFS= read -r raw_au || true
+    local au_ans=""
+    au_ans="$(printf '%s' "${raw_au}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+    if [[ -z "${au_ans}" || "${au_ans}" == "y" || "${au_ans}" == "yes" ]]; then
+      AUTO_UPDATE=1
+      AUTO_UPDATE_REPO="${detected_repo}"
+      if [[ -n "${AUTO_UPDATE_REPO}" ]]; then
+        ok "已开启后台静默自动更新（绑定官方仓库: ${AUTO_UPDATE_REPO}）"
+      else
+        ok "已开启后台静默自动更新"
+      fi
+    else
+      AUTO_UPDATE=0
+      AUTO_UPDATE_REPO=""
+      info "已关闭后台静默自动更新（后续随时可运行 ./scripts/update-unix.sh 开启）"
+    fi
   fi
 }
 
@@ -340,10 +411,17 @@ if [[ ! -f "${CONFIG_PATH}" ]]; then
     if [[ -z "${DEVICE_LABEL}" ]]; then
       DEVICE_LABEL="$(default_linux_hostname)"
     fi
-    write_config_json "${CONFIG_PATH}" "${ENDPOINT}" "${TOKEN}" "${ACCOUNTS}" "${DEVICE_LABEL}" "${TRACKING_START_AT}"
+    if [[ "${AUTO_UPDATE}" -eq 1 ]]; then
+      if [[ -z "${AUTO_UPDATE_REPO}" ]]; then
+        AUTO_UPDATE_REPO="$(probe_health_release_repo "${ENDPOINT}")"
+      fi
+    else
+      AUTO_UPDATE_REPO=""
+    fi
+    write_config_json "${CONFIG_PATH}" "${ENDPOINT}" "${TOKEN}" "${ACCOUNTS}" "${DEVICE_LABEL}" "${TRACKING_START_AT}" "${AUTO_UPDATE}" "${AUTO_UPDATE_REPO}"
   elif [[ -t 0 ]]; then
     run_interactive_wizard
-    write_config_json "${CONFIG_PATH}" "${ENDPOINT}" "${TOKEN}" "${ACCOUNTS}" "${DEVICE_LABEL}" "${TRACKING_START_AT}"
+    write_config_json "${CONFIG_PATH}" "${ENDPOINT}" "${TOKEN}" "${ACCOUNTS}" "${DEVICE_LABEL}" "${TRACKING_START_AT}" "${AUTO_UPDATE}" "${AUTO_UPDATE_REPO}"
   else
     if ! is_valid_endpoint "${ENDPOINT}"; then
       err "--endpoint is required in non-interactive mode (must be a valid https:// URL or http://localhost/127.0.0.1/[::1], and not example.com)."

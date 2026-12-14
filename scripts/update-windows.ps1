@@ -21,6 +21,7 @@ param(
   [switch]$Force,
   [switch]$CheckOnly,
   [switch]$SkipSync,
+  [switch]$NonInteractive,
   [switch]$PauseOnExit
 )
 
@@ -168,7 +169,7 @@ function Resolve-ReleaseZipUrl([string]$InputUrl, [hashtable]$ProxyParams) {
     Write-Info "正在解析 GitHub Release 下载地址: $apiUrl"
     $headers = @{
       "Accept"     = "application/vnd.github+json"
-      "User-Agent" = "agy-family-updater/1.4.0"
+      "User-Agent" = "agy-family-updater/1.4.1"
     }
     $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 20 @ProxyParams
     if ($rel -and $rel.assets) {
@@ -281,6 +282,170 @@ function Copy-SafeUpdateFiles([string]$SourceRoot, [string]$DestRoot) {
   }
 }
 
+function Test-InteractiveTerminal {
+  try {
+    return ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected)
+  } catch {
+    return $false
+  }
+}
+
+function Extract-GitHubRepoFromUrl([string]$Url) {
+  if ([string]::IsNullOrWhiteSpace($Url)) { return "" }
+  $trimmed = $Url.Trim()
+  if ($trimmed -match '^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$)') {
+    $repo = $Matches[1] -replace '\.git$', ''
+    $parts = $repo -split '/'
+    if ($parts.Length -eq 2 -and $parts[0] -notin @(".", "..") -and $parts[1] -notin @(".", "..") -and $repo -match '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+      return $repo
+    }
+  }
+  return ""
+}
+
+function Read-AutoUpdateConfigState([string]$NodeExe, [string]$ConfigFile) {
+  $prevPath = $env:AGY_READ_CONFIG_PATH
+  $env:AGY_READ_CONFIG_PATH = $ConfigFile
+  try {
+    $js = 'const fs = require("node:fs"); const raw = fs.readFileSync(process.env.AGY_READ_CONFIG_PATH, "utf8").replace(/^\uFEFF/, ""); const cfg = JSON.parse(raw); if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) process.exit(2); const hasKey = Object.prototype.hasOwnProperty.call(cfg, "autoUpdate"); const enabled = cfg.autoUpdate === true; const repo = typeof cfg.autoUpdateRepo === "string" ? cfg.autoUpdateRepo.trim() : ""; process.stdout.write(JSON.stringify({ hasKey, enabled, repo }));'
+    $out = & $NodeExe --no-warnings -e $js
+    if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
+    $rawJson = ($out -join "`n").Trim()
+    return ($rawJson | ConvertFrom-Json)
+  } catch {
+    return $null
+  } finally {
+    $env:AGY_READ_CONFIG_PATH = $prevPath
+  }
+}
+
+function Write-AutoUpdateConfigState([string]$NodeExe, [string]$ConfigFile, [bool]$Enabled, [string]$RepoToSet) {
+  $prevPath = $env:AGY_PATCH_CONFIG_PATH
+  $prevEnabled = $env:AGY_PATCH_AUTO_UPDATE
+  $prevRepo = $env:AGY_PATCH_AUTO_UPDATE_REPO
+  $env:AGY_PATCH_CONFIG_PATH = $ConfigFile
+  $env:AGY_PATCH_AUTO_UPDATE = if ($Enabled) { "true" } else { "false" }
+  $env:AGY_PATCH_AUTO_UPDATE_REPO = if ($null -eq $RepoToSet) { "" } else { $RepoToSet.Trim() }
+  try {
+    $js = 'const fs = require("node:fs"); const path = require("node:path"); const cfgPath = process.env.AGY_PATCH_CONFIG_PATH; const enabled = process.env.AGY_PATCH_AUTO_UPDATE === "true"; const repoVal = (process.env.AGY_PATCH_AUTO_UPDATE_REPO || "").trim(); const raw = fs.readFileSync(cfgPath, "utf8").replace(/^\uFEFF/, ""); const cfg = JSON.parse(raw); if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) { throw new Error("config.json must be a JSON object"); } cfg.autoUpdate = enabled; if (repoVal) { cfg.autoUpdateRepo = repoVal; } const dir = path.dirname(cfgPath); const base = path.basename(cfgPath); const tmpPath = path.join(dir, "." + base + ".tmp." + process.pid + "." + Date.now()); const content = JSON.stringify(cfg, null, 2) + "\n"; try { fs.writeFileSync(tmpPath, content, "utf8"); fs.renameSync(tmpPath, cfgPath); } catch (err) { try { fs.unlinkSync(tmpPath); } catch {} throw err; }'
+    & $NodeExe --no-warnings -e $js
+    return ($LASTEXITCODE -eq 0)
+  } catch {
+    return $false
+  } finally {
+    $env:AGY_PATCH_CONFIG_PATH = $prevPath
+    $env:AGY_PATCH_AUTO_UPDATE = $prevEnabled
+    $env:AGY_PATCH_AUTO_UPDATE_REPO = $prevRepo
+  }
+}
+
+$script:autoUpdatePrompted = $false
+
+function Invoke-AutoUpdateTogglePrompt([string]$RepoRoot, [string]$ConfigFile, [string[]]$CandidateUrls) {
+  if ($script:autoUpdatePrompted) { return }
+
+  # Strict anti-hang gates: all 5 conditions must hold
+  if ($CheckOnly) { return }
+  if ($SkipSync -or $NonInteractive) { return }
+  if (-not (Test-InteractiveTerminal)) { return }
+  if (Test-Path (Join-Path $RepoRoot ".git")) { return }
+  if (-not (Test-Path $ConfigFile)) { return }
+
+  $script:autoUpdatePrompted = $true
+
+  $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $nodeCmd) {
+    Write-Warn "未检测到 Node.js，无法自动修改 config.json 的后台静默自动更新设置。"
+    return
+  }
+  $nodeExe = $nodeCmd.Source
+
+  $state = Read-AutoUpdateConfigState -NodeExe $nodeExe -ConfigFile $ConfigFile
+  if ($null -eq $state) {
+    Write-Warn "无法解析配置文件 $ConfigFile，已跳过后台静默自动更新开关提示。"
+    return
+  }
+
+  $detectedRepo = ""
+  foreach ($u in $CandidateUrls) {
+    if (-not [string]::IsNullOrWhiteSpace($u)) {
+      $r = Extract-GitHubRepoFromUrl $u
+      if (-not [string]::IsNullOrWhiteSpace($r)) {
+        $detectedRepo = $r
+        break
+      }
+    }
+  }
+
+  $isEnabled = [bool]$state.enabled
+  $hasKey = [bool]$state.hasKey
+  $existingRepo = if ($state.repo) { ([string]$state.repo).Trim() } else { "" }
+
+  Write-Host ""
+  if (-not $isEnabled) {
+    $displayRepo = if (-not [string]::IsNullOrWhiteSpace($existingRepo)) { $existingRepo } else { $detectedRepo }
+    Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
+    Write-Host "  后台静默自动更新：当前 [未开启]" -ForegroundColor Yellow
+    Write-Host "  开启后，新版本经云端 SHA-256 校验通过将在后台自动静默升级（零弹窗）" -ForegroundColor Gray
+    if (-not [string]::IsNullOrWhiteSpace($displayRepo)) {
+      Write-Host "  自动绑定官方仓库：$displayRepo" -ForegroundColor Gray
+    }
+    Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
+    $rawAns = Read-Host "是否现在一键开启后台静默自动更新？[Y/n]（直接按回车 = 开启）"
+    $ans = if ($null -eq $rawAns) { "" } else { ([string]$rawAns).Trim() }
+
+    if ([string]::IsNullOrWhiteSpace($ans) -or $ans -match '^(?i)(y|yes)$') {
+      $repoToWrite = if ([string]::IsNullOrWhiteSpace($existingRepo) -and -not [string]::IsNullOrWhiteSpace($detectedRepo)) { $detectedRepo } else { "" }
+      $okWrite = Write-AutoUpdateConfigState -NodeExe $nodeExe -ConfigFile $ConfigFile -Enabled $true -RepoToSet $repoToWrite
+      if ($okWrite) {
+        if (-not [string]::IsNullOrWhiteSpace($repoToWrite)) {
+          Write-Ok "已开启后台静默自动更新（已自动写入 config.json，绑定仓库：$repoToWrite）！"
+        } elseif (-not [string]::IsNullOrWhiteSpace($existingRepo)) {
+          Write-Ok "已开启后台静默自动更新（已自动写入 config.json，绑定仓库：$existingRepo）！"
+        } else {
+          Write-Ok "已开启后台静默自动更新（已自动写入 config.json）！"
+        }
+      } else {
+        Write-Warn "写入 $ConfigFile 失败，请稍后检查文件权限或手动设置 autoUpdate。"
+      }
+    } elseif ($ans -match '^(?i)(n|no)$') {
+      if (-not $hasKey) {
+        [void](Write-AutoUpdateConfigState -NodeExe $nodeExe -ConfigFile $ConfigFile -Enabled $false -RepoToSet "")
+      }
+      Write-Info "已保持关闭（后续随时可再次双击本脚本开启）。"
+    } else {
+      Write-Info "已保持关闭（后续随时可再次双击本脚本开启）。"
+    }
+  } else {
+    $bindLabel = if (-not [string]::IsNullOrWhiteSpace($existingRepo)) { $existingRepo } else { "未限制仓库" }
+    Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
+    Write-Host "  后台静默自动更新：当前 [已开启]（绑定：$bindLabel）" -ForegroundColor Green
+    Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
+    $rawAns = Read-Host "直接按回车保持开启，或输入 N 回车关闭自动更新"
+    $ans = if ($null -eq $rawAns) { "" } else { ([string]$rawAns).Trim() }
+
+    if ($ans -match '^(?i)(n|no)$') {
+      $okWrite = Write-AutoUpdateConfigState -NodeExe $nodeExe -ConfigFile $ConfigFile -Enabled $false -RepoToSet ""
+      if ($okWrite) {
+        Write-Warn "已关闭后台静默自动更新（已更新 config.json）。"
+      } else {
+        Write-Warn "写入 $ConfigFile 失败，请稍后检查文件权限或手动修改 autoUpdate。"
+      }
+    } else {
+      if ([string]::IsNullOrWhiteSpace($existingRepo) -and -not [string]::IsNullOrWhiteSpace($detectedRepo)) {
+        $okBind = Write-AutoUpdateConfigState -NodeExe $nodeExe -ConfigFile $ConfigFile -Enabled $true -RepoToSet $detectedRepo
+        if ($okBind) {
+          Write-Ok "保持后台静默自动更新开启状态（已自动补齐官方仓库绑定：$detectedRepo）。"
+        } else {
+          Write-Ok "保持后台静默自动更新开启状态。"
+        }
+      } else {
+        Write-Ok "保持后台静默自动更新开启状态。"
+      }
+    }
+  }
+}
+
 $exitCode = 0
 $tempRoot = $null
 
@@ -390,6 +555,7 @@ try {
     $cmp = Compare-SemVer $localVer $remoteVer
     if ($null -ne $cmp -and $cmp -ge 0 -and -not $Force) {
       Write-Ok "当前已是最新版本（v$localVer >= v$remoteVer），无需更新！"
+      Invoke-AutoUpdateTogglePrompt -RepoRoot $repoRoot -ConfigFile $cfgPath -CandidateUrls @($serverReleaseUrl, $ZipUrl)
       if (-not $CheckOnly -and -not $SkipSync -and (Test-Path $cfgPath)) {
         $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
         if ($nodeCmd) {
@@ -411,6 +577,8 @@ try {
 
   $isGitRepo = (Test-Path (Join-Path $repoRoot ".git")) -and ($null -ne (Get-Command git -ErrorAction SilentlyContinue))
   $didUpdate = $false
+  $usedCandidateUrl = ""
+  $usedDownloadUrl = ""
 
   if ($isGitRepo -and [string]::IsNullOrWhiteSpace($ZipUrl)) {
     Write-Info "检测到 Git 仓库，正在使用 git pull --ff-only 拉取最新代码..."
@@ -444,7 +612,7 @@ try {
 
     if (-not $candidateUrl) {
       Write-Warn "管理员尚未在看板「家庭管理 -> 系统设置」中填写更新包 / Release 链接。"
-      if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+      if (-not $NonInteractive -and -not $SkipSync -and (Test-InteractiveTerminal)) {
         Write-Host "你可以直接粘贴 GitHub Releases 页面链接或 .zip 下载地址（直接回车取消）：" -ForegroundColor Gray
         $pasted = Read-Host "更新链接"
         if (-not [string]::IsNullOrWhiteSpace($pasted)) {
@@ -478,6 +646,8 @@ try {
       throw "无法解析有效的下载链接: $candidateUrl"
     }
     Assert-SafeHttpsUrl $downloadUrl "最终下载地址"
+    $usedCandidateUrl = $candidateUrl
+    $usedDownloadUrl = $downloadUrl
 
     $tempRoot   = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-update-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
     $zipFile    = Join-Path $tempRoot "release.zip"
@@ -549,6 +719,8 @@ try {
     Write-Ok "升级完成：v$localVer -> v$afterVer"
   }
 
+  Invoke-AutoUpdateTogglePrompt -RepoRoot $repoRoot -ConfigFile $cfgPath -CandidateUrls @($serverReleaseUrl, $usedCandidateUrl, $usedDownloadUrl)
+
   if (-not $SkipSync) {
     $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
     if ($nodeCmd) {
@@ -583,7 +755,7 @@ try {
   if ($tempRoot -and (Test-Path $tempRoot)) {
     try { [System.IO.Directory]::Delete($tempRoot, $true) } catch {}
   }
-  if ($PauseOnExit) {
+  if ($PauseOnExit -and -not $NonInteractive -and (Test-InteractiveTerminal)) {
     Write-Host ""
     Read-Host "按回车键关闭窗口" | Out-Null
   }

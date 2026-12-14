@@ -3,11 +3,11 @@
 .SYNOPSIS
   打包纯成员端成品压缩包（供 GitHub Release 附件下载，不含后端代码、测试与个人配置）。
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File .\scripts\pack-client.ps1 -Version v1.4.0
+  powershell -ExecutionPolicy Bypass -File .\scripts\pack-client.ps1 -Version v1.4.1
 #>
 [CmdletBinding()]
 param(
-  [string]$Version = "v1.4.0",
+  [string]$Version = "v1.4.1",
   [string]$OutDir = ""
 )
 

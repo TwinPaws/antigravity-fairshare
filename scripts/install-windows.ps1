@@ -30,6 +30,8 @@ param(
   [int]$JitterSeconds = 30,
   [string]$TaskName = "AgyFamilyQuotaMonitor",
   [int]$BackfillDays = 30,
+  [switch]$AutoUpdate,
+  [string]$AutoUpdateRepo = "",
   [switch]$SkipBackfill,
   [switch]$SkipDoctor,
   [switch]$PauseOnExit
@@ -44,6 +46,12 @@ try {
   [Console]::OutputEncoding = $utf8NoBom
 } catch {
   # Ignore when stdin/stdout is redirected (non-interactive)
+}
+
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+  # Ignore on newer .NET runtimes
 }
 
 function Write-Banner {
@@ -167,7 +175,9 @@ function Write-CollectorConfigFile(
   [string]$MemberToken,
   [string[]]$AllowedAccounts,
   [string]$Label,
-  [string]$StartAt
+  [string]$StartAt,
+  [bool]$EnableAutoUpdate = $false,
+  [string]$AutoUpdateRepoValue = ""
 ) {
   $acctArray = New-Object System.Collections.Generic.List[string]
   $seen = @{}
@@ -178,6 +188,8 @@ function Write-CollectorConfigFile(
       $acctArray.Add($norm)
     }
   }
+
+  $trimmedRepo = if ([string]::IsNullOrWhiteSpace($AutoUpdateRepoValue)) { $null } else { $AutoUpdateRepoValue.Trim() }
 
   $cfgObj = [ordered]@{
     endpoint        = $EndpointUrl.TrimEnd('/')
@@ -191,6 +203,8 @@ function Write-CollectorConfigFile(
     copyDb          = $false
     ephemeral       = $false
     proxy           = $null
+    autoUpdate      = $EnableAutoUpdate
+    autoUpdateRepo  = $trimmedRepo
   }
 
   $cfgDir = Split-Path -Parent $Path
@@ -213,13 +227,36 @@ function Test-ValidInstallerEndpoint([string]$Url) {
   return $false
 }
 
+function Probe-HealthReleaseRepo([string]$EndpointUrl) {
+  if ([string]::IsNullOrWhiteSpace($EndpointUrl)) { return "" }
+  try {
+    $healthUrl = $EndpointUrl.TrimEnd('/') + "/api/v1/health"
+    $health = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 5 -Headers @{ "User-Agent" = "agy-family-installer/1.4.1" }
+    if ($health -and ($health.PSObject.Properties.Name -contains "release_download_url") -and $health.release_download_url) {
+      $u = ([string]$health.release_download_url).Trim()
+      if ($u -match '^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$)') {
+        $repo = $Matches[1] -replace '\.git$', ''
+        $parts = $repo -split '/'
+        if ($parts.Length -eq 2 -and $parts[0] -notin @(".", "..") -and $parts[1] -notin @(".", "..") -and $repo -match '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+          return $repo
+        }
+      }
+    }
+  } catch {
+    # Best-effort probe; silently ignore network/parse errors
+  }
+  return ""
+}
+
 function Invoke-InteractiveWizard(
   [string]$NodeExe,
   [string]$DoctorScript,
   [string]$DefaultEndpoint,
   [string]$PresetToken,
   [string]$PresetAccounts,
-  [string]$PresetLabel
+  [string]$PresetLabel,
+  [bool]$PresetAutoUpdate = $false,
+  [string]$PresetAutoUpdateRepo = ""
 ) {
   Write-Host ""
   Write-Host "------------------------------------------------------------" -ForegroundColor DarkCyan
@@ -231,7 +268,7 @@ function Invoke-InteractiveWizard(
   if (-not (Test-ValidInstallerEndpoint $finalEndpoint)) {
     $finalEndpoint = ""
     Write-Host ""
-    Write-Info "步骤 1/4：输入管理员提供的家庭看板服务地址"
+    Write-Info "步骤 1/5：输入管理员提供的家庭看板服务地址"
     Write-Host "  （例如：https://quota.your-domain.com ，粘贴后直接回车；仅允许 https:// 或本机 loopback）" -ForegroundColor DarkGray
     while ($true) {
       $rawEp = (Read-Host "请输入看板地址").Trim().Trim('"').Trim("'")
@@ -260,7 +297,7 @@ function Invoke-InteractiveWizard(
     }
   } else {
     Write-Host ""
-    Write-Info "步骤 2/4：正在自动扫描本机 usage-monitor 中的 Google 账号..."
+    Write-Info "步骤 2/5：正在自动扫描本机 usage-monitor 中的 Google 账号..."
     $detected = @(Discover-LocalAccounts -NodeExe $NodeExe -DoctorScript $DoctorScript)
 
     if ($detected.Count -gt 0) {
@@ -321,7 +358,7 @@ function Invoke-InteractiveWizard(
   $finalToken = $PresetToken.Trim()
   if ([string]::IsNullOrWhiteSpace($finalToken)) {
     Write-Host ""
-    Write-Info "步骤 3/4：粘贴管理员发给你的个人采集 Token"
+    Write-Info "步骤 3/5：粘贴管理员发给你的个人采集 Token"
     Write-Host "  （提示：在 PowerShell 窗口中点击右键或按 Ctrl+V 即可粘贴）" -ForegroundColor DarkGray
     while ($true) {
       $rawToken = (Read-Host "请粘贴个人 Token").Trim().Trim('"').Trim("'")
@@ -344,7 +381,7 @@ function Invoke-InteractiveWizard(
   if ([string]::IsNullOrWhiteSpace($finalLabel)) {
     $defaultHost = if (-not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME)) { $env:COMPUTERNAME } else { "Windows-PC" }
     Write-Host ""
-    Write-Info "步骤 4/4：设置本机设备名称（看板展示用）"
+    Write-Info "步骤 4/5：设置本机设备名称（看板展示用）"
     Write-Host "  （多设备提示：如同时在多台电脑使用，可输入如 '公司电脑' 或 '家里笔记本' 方便区分）" -ForegroundColor DarkGray
     $rawLabel = (Read-Host "请输入设备名称（直接回车默认: $defaultHost）").Trim()
     if ([string]::IsNullOrWhiteSpace($rawLabel)) {
@@ -355,11 +392,48 @@ function Invoke-InteractiveWizard(
     Write-Ok "设备名称: $finalLabel"
   }
 
+  # Step 5: Silent Auto-Update setting
+  $finalAutoUpdate = $false
+  $finalAutoUpdateRepo = ""
+  $detectedRepo = if ($null -eq $PresetAutoUpdateRepo) { "" } else { $PresetAutoUpdateRepo.Trim() }
+  if ([string]::IsNullOrWhiteSpace($detectedRepo)) {
+    $detectedRepo = Probe-HealthReleaseRepo -EndpointUrl $finalEndpoint
+  }
+
+  if ($PresetAutoUpdate) {
+    $finalAutoUpdate = $true
+    $finalAutoUpdateRepo = $detectedRepo
+  } else {
+    Write-Host ""
+    Write-Info "步骤 5/5：后台静默自动更新设置（推荐开启）"
+    Write-Host "  开启后，新版本经云端 SHA-256 校验通过将在后台自动静默升级（零弹窗）" -ForegroundColor DarkGray
+    if (-not [string]::IsNullOrWhiteSpace($detectedRepo)) {
+      Write-Host "  自动绑定官方仓库：$detectedRepo" -ForegroundColor DarkGray
+    }
+    $rawAu = Read-Host "是否开启后台静默自动更新？[Y/n]（直接按回车 = 开启）"
+    $auAns = if ($null -eq $rawAu) { "" } else { ([string]$rawAu).Trim() }
+    if ([string]::IsNullOrWhiteSpace($auAns) -or $auAns -match '^(?i)(y|yes)$') {
+      $finalAutoUpdate = $true
+      $finalAutoUpdateRepo = $detectedRepo
+      if (-not [string]::IsNullOrWhiteSpace($finalAutoUpdateRepo)) {
+        Write-Ok "已开启后台静默自动更新（绑定官方仓库: $finalAutoUpdateRepo）"
+      } else {
+        Write-Ok "已开启后台静默自动更新"
+      }
+    } else {
+      $finalAutoUpdate = $false
+      $finalAutoUpdateRepo = ""
+      Write-Info "已关闭后台静默自动更新（后续随时可双击 Windows一键更新.bat 开启）"
+    }
+  }
+
   return [ordered]@{
-    Endpoint    = $finalEndpoint
-    Token       = $finalToken
-    Accounts    = @($selectedAccounts.ToArray())
-    DeviceLabel = $finalLabel
+    Endpoint       = $finalEndpoint
+    Token          = $finalToken
+    Accounts       = @($selectedAccounts.ToArray())
+    DeviceLabel    = $finalLabel
+    AutoUpdate     = $finalAutoUpdate
+    AutoUpdateRepo = $finalAutoUpdateRepo
   }
 }
 
@@ -403,13 +477,23 @@ try {
       } else {
         "Windows-PC"
       }
+      $nonInteractiveAu = [bool]$AutoUpdate
+      $nonInteractiveRepo = ""
+      if ($nonInteractiveAu) {
+        $nonInteractiveRepo = $AutoUpdateRepo.Trim()
+        if ([string]::IsNullOrWhiteSpace($nonInteractiveRepo)) {
+          $nonInteractiveRepo = Probe-HealthReleaseRepo -EndpointUrl $Endpoint.Trim()
+        }
+      }
       Write-CollectorConfigFile `
         -Path $ConfigPath `
         -EndpointUrl $Endpoint.Trim() `
         -MemberToken $Token `
         -AllowedAccounts ([string[]]$acctList) `
         -Label $labelToUse `
-        -StartAt $TrackingStartAt
+        -StartAt $TrackingStartAt `
+        -EnableAutoUpdate $nonInteractiveAu `
+        -AutoUpdateRepoValue $nonInteractiveRepo
     } elseif ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
       $wizard = Invoke-InteractiveWizard `
         -NodeExe $nodeExe `
@@ -417,7 +501,9 @@ try {
         -DefaultEndpoint $Endpoint `
         -PresetToken $Token `
         -PresetAccounts $Accounts `
-        -PresetLabel $DeviceLabel
+        -PresetLabel $DeviceLabel `
+        -PresetAutoUpdate ([bool]$AutoUpdate) `
+        -PresetAutoUpdateRepo $AutoUpdateRepo
 
       Write-CollectorConfigFile `
         -Path $ConfigPath `
@@ -425,7 +511,9 @@ try {
         -MemberToken $wizard.Token `
         -AllowedAccounts ([string[]]$wizard.Accounts) `
         -Label $wizard.DeviceLabel `
-        -StartAt $TrackingStartAt
+        -StartAt $TrackingStartAt `
+        -EnableAutoUpdate ([bool]$wizard.AutoUpdate) `
+        -AutoUpdateRepoValue ([string]$wizard.AutoUpdateRepo)
     } else {
       if (-not $hasValidEndpoint) {
         throw "--endpoint is required in non-interactive mode (must be a valid https:// URL or http://localhost/127.0.0.1/[::1], and not example.com)."

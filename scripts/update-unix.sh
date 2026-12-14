@@ -14,6 +14,7 @@ err()  { printf '\033[31m[ERR ]\033[0m %s\n' "$*" >&2; }
 
 TEMP_ROOT=""
 COPY_IN_PROGRESS=0
+AUTO_UPDATE_PROMPTED=0
 cleanup() {
   local rc=$?
   if [[ "${COPY_IN_PROGRESS}" -eq 1 && "${rc}" -ne 0 ]]; then
@@ -194,6 +195,200 @@ compute_sha256() {
   return 1
 }
 
+extract_github_repo_from_url() {
+  local u="$1"
+  local node_bin="$2"
+  [[ -n "${u}" ]] || return 0
+  if [[ -n "${node_bin}" ]]; then
+    "${node_bin}" --no-warnings -e '
+      const u = String(process.argv[1] || "").trim();
+      const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:\/|$)/i.exec(u);
+      if (m) {
+        const repo = m[1].replace(/\.git$/i, "");
+        const parts = repo.split("/");
+        if (parts.length === 2 && parts[0] !== "." && parts[0] !== ".." && parts[1] !== "." && parts[1] !== ".." && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+          process.stdout.write(repo);
+        }
+      }
+    ' "${u}" 2>/dev/null || true
+    return 0
+  fi
+  local re='^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(/|$)'
+  if [[ "${u}" =~ ${re} ]]; then
+    local repo="${BASH_REMATCH[1]}"
+    repo="${repo%.git}"
+    printf '%s' "${repo}"
+  fi
+}
+
+write_auto_update_config_state() {
+  local node_bin="$1"
+  local cfg_path="$2"
+  local enabled_str="$3"
+  local repo_val="$4"
+  AGY_PATCH_CONFIG_PATH="${cfg_path}" \
+  AGY_PATCH_AUTO_UPDATE="${enabled_str}" \
+  AGY_PATCH_AUTO_UPDATE_REPO="${repo_val}" \
+  "${node_bin}" --no-warnings -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const cfgPath = process.env.AGY_PATCH_CONFIG_PATH;
+    const enabled = process.env.AGY_PATCH_AUTO_UPDATE === "true";
+    const repoVal = (process.env.AGY_PATCH_AUTO_UPDATE_REPO || "").trim();
+    const raw = fs.readFileSync(cfgPath, "utf8").replace(/^\uFEFF/, "");
+    const cfg = JSON.parse(raw);
+    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
+      throw new Error("config.json must be a JSON object");
+    }
+    cfg.autoUpdate = enabled;
+    if (repoVal) {
+      cfg.autoUpdateRepo = repoVal;
+    }
+    const dir = path.dirname(cfgPath);
+    const base = path.basename(cfgPath);
+    const tmpPath = path.join(dir, "." + base + ".tmp." + process.pid + "." + Date.now());
+    const content = JSON.stringify(cfg, null, 2) + "\n";
+    let mode;
+    try { mode = fs.statSync(cfgPath).mode & 0o777; } catch {}
+    try {
+      fs.writeFileSync(tmpPath, content, mode ? { encoding: "utf8", mode } : "utf8");
+      fs.renameSync(tmpPath, cfgPath);
+    } catch (err) {
+      try { fs.unlinkSync(tmpPath); } catch {}
+      throw err;
+    }
+  '
+}
+
+prompt_auto_update_toggle() {
+  local repo_root="$1"
+  local cfg_path="$2"
+  local node_bin="$3"
+  local check_only="$4"
+  local skip_sync="$5"
+  local non_interactive="$6"
+  shift 6
+
+  if [[ "${AUTO_UPDATE_PROMPTED}" -eq 1 ]]; then
+    return 0
+  fi
+
+  # Strict anti-hang gates: all 5 conditions must hold
+  [[ "${check_only}" -eq 0 ]] || return 0
+  [[ "${skip_sync}" -eq 0 && "${non_interactive}" -eq 0 ]] || return 0
+  [[ -t 0 && -t 1 ]] || return 0
+  [[ ! -e "${repo_root}/.git" ]] || return 0
+  [[ -f "${cfg_path}" ]] || return 0
+
+  AUTO_UPDATE_PROMPTED=1
+
+  if [[ -z "${node_bin}" ]]; then
+    warn "未检测到 Node.js，无法自动修改 config.json 的后台静默自动更新设置。"
+    return 0
+  fi
+
+  local state_lines=""
+  if ! state_lines="$("${node_bin}" --no-warnings -e '
+    const fs = require("node:fs");
+    const raw = fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "");
+    const cfg = JSON.parse(raw);
+    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) process.exit(2);
+    const hasKey = Object.prototype.hasOwnProperty.call(cfg, "autoUpdate") ? "1" : "0";
+    const enabled = cfg.autoUpdate === true ? "1" : "0";
+    const repo = typeof cfg.autoUpdateRepo === "string" ? cfg.autoUpdateRepo.trim() : "";
+    process.stdout.write(hasKey + "\t" + enabled + "\t" + repo);
+  ' "${cfg_path}" 2>/dev/null)"; then
+    warn "无法解析配置文件 ${cfg_path}，已跳过后台静默自动更新开关提示。"
+    return 0
+  fi
+
+  local has_key="0"
+  local is_enabled="0"
+  local existing_repo=""
+  IFS=$'\t' read -r has_key is_enabled existing_repo <<< "${state_lines}" || true
+
+  local detected_repo=""
+  local cand_url=""
+  for cand_url in "$@"; do
+    if [[ -n "${cand_url}" ]]; then
+      detected_repo="$(extract_github_repo_from_url "${cand_url}" "${node_bin}")"
+      if [[ -n "${detected_repo}" ]]; then
+        break
+      fi
+    fi
+  done
+
+  echo ""
+  if [[ "${is_enabled}" != "1" ]]; then
+    local display_repo="${existing_repo:-${detected_repo}}"
+    echo "------------------------------------------------------------"
+    echo "  后台静默自动更新：当前 [未开启]"
+    echo "  开启后，新版本经云端 SHA-256 校验通过将在后台自动静默升级（零弹窗）"
+    if [[ -n "${display_repo}" ]]; then
+      echo "  自动绑定官方仓库：${display_repo}"
+    fi
+    echo "------------------------------------------------------------"
+    printf '是否现在一键开启后台静默自动更新？[Y/n]（直接按回车 = 开启）: '
+    local raw_ans=""
+    IFS= read -r raw_ans || true
+    local ans=""
+    ans="$(printf '%s' "${raw_ans}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+
+    if [[ -z "${ans}" || "${ans}" == "y" || "${ans}" == "yes" ]]; then
+      local repo_to_write=""
+      if [[ -z "${existing_repo}" && -n "${detected_repo}" ]]; then
+        repo_to_write="${detected_repo}"
+      fi
+      if write_auto_update_config_state "${node_bin}" "${cfg_path}" "true" "${repo_to_write}"; then
+        if [[ -n "${repo_to_write}" ]]; then
+          ok "已开启后台静默自动更新（已自动写入 config.json，绑定仓库：${repo_to_write}）！"
+        elif [[ -n "${existing_repo}" ]]; then
+          ok "已开启后台静默自动更新（已自动写入 config.json，绑定仓库：${existing_repo}）！"
+        else
+          ok "已开启后台静默自动更新（已自动写入 config.json）！"
+        fi
+      else
+        warn "写入 ${cfg_path} 失败，请稍后检查文件权限或手动设置 autoUpdate。"
+      fi
+    elif [[ "${ans}" == "n" || "${ans}" == "no" ]]; then
+      if [[ "${has_key}" != "1" ]]; then
+        write_auto_update_config_state "${node_bin}" "${cfg_path}" "false" "" || true
+      fi
+      info "已保持关闭（后续随时可再次运行本脚本开启）。"
+    else
+      info "已保持关闭（后续随时可再次运行本脚本开启）。"
+    fi
+  else
+    local bind_label="${existing_repo:-未限制仓库}"
+    echo "------------------------------------------------------------"
+    echo "  后台静默自动更新：当前 [已开启]（绑定：${bind_label}）"
+    echo "------------------------------------------------------------"
+    printf '直接按回车保持开启，或输入 N 回车关闭自动更新: '
+    local raw_ans=""
+    IFS= read -r raw_ans || true
+    local ans=""
+    ans="$(printf '%s' "${raw_ans}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+
+    if [[ "${ans}" == "n" || "${ans}" == "no" ]]; then
+      if write_auto_update_config_state "${node_bin}" "${cfg_path}" "false" ""; then
+        warn "已关闭后台静默自动更新（已更新 config.json）。"
+      else
+        warn "写入 ${cfg_path} 失败，请稍后检查文件权限或手动修改 autoUpdate。"
+      fi
+    else
+      if [[ -z "${existing_repo}" && -n "${detected_repo}" ]]; then
+        if write_auto_update_config_state "${node_bin}" "${cfg_path}" "true" "${detected_repo}"; then
+          ok "保持后台静默自动更新开启状态（已自动补齐官方仓库绑定：${detected_repo}）。"
+        else
+          ok "保持后台静默自动更新开启状态。"
+        fi
+      else
+        ok "保持后台静默自动更新开启状态。"
+      fi
+    fi
+  fi
+}
+
 main() {
   local CONFIG_PATH=""
   local ENDPOINT=""
@@ -203,6 +398,7 @@ main() {
   local FORCE=0
   local CHECK_ONLY=0
   local SKIP_SYNC=0
+  local NON_INTERACTIVE=0
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -214,6 +410,7 @@ main() {
       --force)           FORCE=1; shift ;;
       --check-only)      CHECK_ONLY=1; shift ;;
       --skip-sync)       SKIP_SYNC=1; shift ;;
+      --non-interactive) NON_INTERACTIVE=1; shift ;;
       -h|--help)
         cat <<'EOF'
 用法: ./scripts/update-unix.sh [选项]
@@ -227,6 +424,7 @@ main() {
   --force                  即使当前已是最新版本或降级也强制更新
   --check-only             仅检查版本，不执行下载与覆盖
   --skip-sync              跳过更新后的自检与快速同步
+  --non-interactive        禁用所有交互提示（适用于脚本或后台静默调用）
 EOF
         return 0
         ;;
@@ -353,6 +551,7 @@ EOF
     CMP="$(compare_semver "${NODE_BIN}" "${LOCAL_VER}" "${REMOTE_VER}")"
     if [[ ( "${CMP}" == "0" || "${CMP}" == "1" ) && "${FORCE}" -eq 0 ]]; then
       ok "当前已是最新版本（v${LOCAL_VER} >= v${REMOTE_VER}），无需更新！"
+      prompt_auto_update_toggle "${REPO_ROOT}" "${CONFIG_PATH}" "${NODE_BIN}" "${CHECK_ONLY}" "${SKIP_SYNC}" "${NON_INTERACTIVE}" "${SERVER_RELEASE_URL}" "${ZIP_URL}"
       if [[ "${CHECK_ONLY}" -eq 0 && "${SKIP_SYNC}" -eq 0 && -n "${NODE_BIN}" && -f "${CONFIG_PATH}" ]]; then
         info "正在执行一次快速同步，确保看板状态最新..."
         "${NODE_BIN}" --no-warnings "${COLLECTOR_DIR}/bin/agy-family-collect.mjs" --config "${CONFIG_PATH}" --once --jitter 0 || true
@@ -370,6 +569,9 @@ EOF
   fi
 
   trap cleanup EXIT
+
+  local USED_CANDIDATE_URL=""
+  local USED_DOWNLOAD_URL=""
 
   if [[ -d "${REPO_ROOT}/.git" && -z "${ZIP_URL}" ]] && command -v git >/dev/null 2>&1; then
     info "检测到 Git 仓库，正在使用 git pull --ff-only 拉取最新代码..."
@@ -393,7 +595,7 @@ EOF
       CANDIDATE_URL="${SERVER_RELEASE_URL}"
       USED_SERVER_RELEASE_URL=1
     fi
-    if [[ -z "${CANDIDATE_URL}" && -t 0 ]]; then
+    if [[ -z "${CANDIDATE_URL}" && "${NON_INTERACTIVE}" -eq 0 && "${SKIP_SYNC}" -eq 0 && -t 0 && -t 1 ]]; then
       warn "管理员尚未在看板「家庭管理 -> 系统设置」中填写更新包 / Release 链接。"
       printf '请粘贴 GitHub Releases 页面链接或 .zip 下载地址（直接回车取消）：'
       local PASTED_URL=""
@@ -474,6 +676,8 @@ EOF
       err "最终下载地址必须为有效的 https:// 地址且不能包含用户名/密码（userinfo）: ${DOWNLOAD_URL}"
       return 1
     fi
+    USED_CANDIDATE_URL="${CANDIDATE_URL}"
+    USED_DOWNLOAD_URL="${DOWNLOAD_URL}"
 
     TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agy-update-XXXXXX")"
     local ZIP_FILE="${TEMP_ROOT}/release.zip"
@@ -636,6 +840,8 @@ EOF
   local AFTER_VER
   AFTER_VER="$(read_local_version "${NODE_BIN}" "${COLLECTOR_DIR}")"
   ok "升级完成：v${LOCAL_VER} -> v${AFTER_VER}"
+
+  prompt_auto_update_toggle "${REPO_ROOT}" "${CONFIG_PATH}" "${NODE_BIN}" "${CHECK_ONLY}" "${SKIP_SYNC}" "${NON_INTERACTIVE}" "${SERVER_RELEASE_URL}" "${USED_CANDIDATE_URL}" "${USED_DOWNLOAD_URL}"
 
   if [[ "${SKIP_SYNC}" -eq 0 && -n "${NODE_BIN}" ]]; then
     if [[ -f "${CONFIG_PATH}" ]]; then
