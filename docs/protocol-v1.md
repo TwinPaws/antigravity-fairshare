@@ -157,7 +157,7 @@ The local collector runs on **Node.js >= 22.5** (pure ESM, **0 npm dependencies*
   - `observed_at_ms`: `Math.max(Number(acct.updatedAtMs) || 0, Date.parse(acct.latestSnapshot?.fetchedAt || '') || 0)`
   - `is_stale`: `observed_at_ms <= 0 || (Date.now() - observed_at_ms) > 21600000`
   - `tier`: `{ tier_id: latestSnapshot?.tierId || null, tier_name: latestSnapshot?.tierName || null, tier_multiplier: latestSnapshot?.tierMultiplier ?? null, plan_name: latestSnapshot?.planName || null }`
-  - **`recent_points`** (for pinpointing bonus early resets across offline gaps): from `acct.pools[label].points` (`[[tsMs, rem5hPct, remWeeklyPct], ...]`), include points from the last 24 hours (`tsMs >= now - 86400000`), deduplicated/downsampled to at most 48 points per pool (always preserving any point where `remWeeklyPct` jumped upward by `>= 5`!).
+  - **`recent_points`** (for pinpointing bonus early resets across offline gaps): from `acct.pools[label].points` (`[[tsMs, rem5hPct, remWeeklyPct], ...]`), include points from the last 24 hours (`tsMs >= now - 86400000`), deduplicated/downsampled to at most 48 points per pool (always preserving endpoints and any point where `remWeeklyPct` jumped upward by `>= 5` + its predecessor, and reserving up to 8 uniform-spacing slots while retaining immediate post-jump follow-up points `i + 1` and sharp downward snap-backs `delta <= -15`).
 
 ### 2.5 Rolling Sync Window & Google Colab Dual-Mode
 
@@ -769,17 +769,21 @@ Let `prevUsed = 100 - prev.remaining_weekly_pct`, `newUsed = 100 - incoming.rema
      - `incoming.reset_weekly_ms != null && incoming.reset_weekly_ms > prev.reset_weekly_ms + 3600000`
    - `newCycleStartMs = prev.reset_weekly_ms != null && prev.reset_weekly_ms <= incoming.observed_at_ms ? prev.reset_weekly_ms : incoming.observed_at_ms`
 3. **Bonus Early Reset (`open_reason = 'bonus_early_reset'`)**:
-   - Triggered if NOT a scheduled reset AND:
+   - Triggered if NOT a scheduled reset AND a candidate jump satisfies `isBonusResetJump(prePct, jumpPct)`:
      - **`rolloverDrop`**: `prevUsed >= 5 && newUsed < 1` (jumped back to `>99%`), **OR**
      - **`weeklySuddenResetDrop`**: `prevUsed >= 15 && newUsed <= prevUsed * 0.25 && (prevUsed - newUsed) >= 15`
-   - **Timestamp Pinpointing via `recent_points`**:
-     - Scan `incoming.recent_points` (`[[tsMs, rem5hPct, remWeeklyPct], ...]`, sorted ascending) for the earliest point `p[i]` after `activeCycle.cycle_start_ms + 1800000` where `p[i][2] - p[i-1][2] >= 15` (or `p[i-1][2] <= 95 && p[i][2] >= 99`).
-     - If found, set `newCycleStartMs = p[i][0]`; otherwise `newCycleStartMs = incoming.observed_at_ms`.
-   - Also check `recent_points` even if `prev -> incoming` net delta was partially masked by heavy usage right after a bonus reset: if two consecutive points inside `recent_points` (both `> prev.observed_at_ms`) satisfy `weeklySuddenResetDrop` or `rolloverDrop`, trigger `bonus_early_reset` at `p[i][0]`!
+   - **Sustained-Elevation Confirmation & Transient Spike Guard (`BONUS_RESET_CONFIRM_MS = 180000`)**:
+     - Merge any active `pending_bonus_reset:<scope>:<member>:<pool>` tail anchor, `prev`, `incoming.recent_points` (deduplicated & clamped `<= incoming.observed_at_ms`), and authoritative `incoming.remaining_weekly_pct` into a chronological `[tsMs, remWeeklyPct]` series (`buildObservationSeries`).
+     - Scan jumps with `jumpTs >= max(activeCycle.cycle_start_ms + 1800000, cycle_undo_floor + 1)`:
+       - **Snap-back rejection**: if any subsequent observation reaches `<= prePct + min(2, (jumpPct - prePct) * 0.25)` before staying elevated for `180000` ms (`3 min`), treat the jump as a transient API glitch and continue scanning (so a later real reset still pins to its true `jumpTs`).
+       - **Confirmed cut**: once elevated above `snapbackCeiling` for `>= 180000` ms (even if heavy usage subsequently drops quota, e.g. `100% -> 80%`), open `bonus_early_reset` at `newCycleStartMs = jumpTs` and clear any pending key.
+       - **Deferred tail spike**: if `< 180000` ms has elapsed after an un-reverted jump at the tail of the series, persist `pending_bonus_reset:<scope>:<member>:<pool>` in `app_settings` (24h TTL) without cutting yet; the next sync confirms at `jumpTs` or clears on snap-back (`scheduled_reset`, `manual_reset`, and `undo` also clear pending).
+     - **Undo replay guard & legacy compatibility**: undoing a `bonus_early_reset` via `POST /api/v1/cycles/undo` records `cycle_undo_floor:<scope>:<member>:<pool>` = `max(cycle_start_ms, nowMs)` in `app_settings` so replaying `recent_points` cannot immediately reopen the reverted cycle; legacy callers that omit `recent_points` (with no pending entry) retain direct `isBonusResetJump(prev, incoming)` evaluation.
 4. **Atomic Transition**:
    - Inside one D1 batch:
-     1. `UPDATE quota_cycles SET cycle_end_ms = ? WHERE cycle_id = ?`
+     1. `UPDATE quota_cycles SET cycle_end_ms = ?, weights_snapshot_json = ? WHERE cycle_id = ?`
      2. `INSERT INTO quota_cycles (scope_type, member_id, pool_key, cycle_number, cycle_start_ms, expected_reset_ms, cycle_end_ms, open_reason, prev_remaining_pct, new_remaining_pct, triggered_by_member, note, created_at) VALUES (...)`
+     3. Delete any `pending_bonus_reset:*` row for that `(scope_type, member_id, pool_key)`.
 
 ---
 
