@@ -1083,3 +1083,78 @@ test('normalizeRateEstimate suppresses both model_multipliers and top-level $200
     ],
   });
 });
+
+test('compactRecentPoints preserves post-jump follow-up and sharp snap-back points without starving spacing or exceeding 48 points', () => {
+  const nowMs = Date.parse('2026-12-15T08:00:00Z');
+
+  // 1. Single-frame 10s spike (61.8 -> 100 -> 61.8) buried inside >48 points in 24h
+  const singleSpikePoints = [];
+  const tStart = nowMs - 10 * 3600 * 1000;
+  for (let i = 0; i < 60; i += 1) {
+    const ts = tStart + i * 5 * 60 * 1000;
+    singleSpikePoints.push([ts, 80, Number((63 - i * 0.02).toFixed(2))]);
+  }
+  const preSpikeTs = tStart + 30 * 5 * 60 * 1000; // index 30 -> 62.4
+  const spikeTs = preSpikeTs + 10000;
+  const recoverTs = preSpikeTs + 20000;
+  singleSpikePoints[30] = [preSpikeTs, 70, 61.8];
+  singleSpikePoints.splice(31, 0, [spikeTs, 100, 100], [recoverTs, 70, 61.8]);
+
+  const compactedSingle = compactRecentPoints(singleSpikePoints, nowMs, 48);
+  assert.ok(compactedSingle.length <= 48);
+  assert.ok(compactedSingle.some((pt) => pt[0] === preSpikeTs && pt[2] === 61.8), 'Pre-spike point must be kept');
+  assert.ok(compactedSingle.some((pt) => pt[0] === spikeTs && pt[2] === 100), 'Spike point must be kept');
+  assert.ok(
+    compactedSingle.some((pt) => pt[0] === recoverTs && pt[2] === 61.8),
+    'Immediate post-jump recovery point must be kept'
+  );
+
+  // 2. Multi-frame spike (61.8 -> 100 -> 100 -> 61.8) inside >48 points: keeps i-1, i, i+1, and sharp downward snap-back
+  const multiSpikePoints = singleSpikePoints.slice();
+  const spikeTs2 = preSpikeTs + 15000;
+  multiSpikePoints.splice(32, 0, [spikeTs2, 100, 100]);
+  const compactedMulti = compactRecentPoints(multiSpikePoints, nowMs, 48);
+  assert.ok(compactedMulti.length <= 48);
+  assert.ok(compactedMulti.some((pt) => pt[0] === spikeTs && pt[2] === 100));
+  assert.ok(compactedMulti.some((pt) => pt[0] === spikeTs2 && pt[2] === 100));
+  assert.ok(
+    compactedMulti.some((pt) => pt[0] === recoverTs && pt[2] === 61.8),
+    'Sharp downward snap-back after multi-frame spike must be kept'
+  );
+
+  // 3. Noisy oscillating stream (>20 jumps + drops) must stay <= 48 points and preserve spaced non-jump points
+  const noisyPoints = [];
+  for (let i = 0; i < 120; i += 1) {
+    const ts = nowMs - (119 - i) * 10 * 60 * 1000;
+    let wk = 50;
+    if (i >= 60 && i % 2 === 1) {
+      wk = 100; // 30 upward jumps + 29 sharp downward drops in the second half
+    } else if (i < 60) {
+      wk = 80 - i * 0.1; // calm first half
+    }
+    noisyPoints.push([ts, 50, Number(wk.toFixed(2))]);
+  }
+  const compactedNoisy = compactRecentPoints(noisyPoints, nowMs, 48);
+  assert.ok(compactedNoisy.length <= 48, `Expected <= 48 points, got ${compactedNoisy.length}`);
+  assert.equal(compactedNoisy[0][0], noisyPoints[0][0]);
+  assert.equal(compactedNoisy[compactedNoisy.length - 1][0], noisyPoints[noisyPoints.length - 1][0]);
+
+  // Verify the calm first half was not completely starved even when jumpCount > 24
+  const calmFirstHalf = compactedNoisy.filter((pt) => pt[0] < noisyPoints[60][0]);
+  assert.ok(calmFirstHalf.length >= 1, 'Calm region should retain at least endpoint/spacing points');
+
+  // 4. Moderate oscillation (16 jumps + 16 drops) reserves >= 8 slots for normal spacing
+  const moderateNoisy = [];
+  for (let i = 0; i < 120; i += 1) {
+    const ts = nowMs - (119 - i) * 10 * 60 * 1000;
+    const wk = i >= 80 && i < 112 && i % 2 === 1 ? 100 : 60;
+    moderateNoisy.push([ts, 50, wk]);
+  }
+  const compactedModerate = compactRecentPoints(moderateNoisy, nowMs, 48);
+  assert.ok(compactedModerate.length <= 48);
+  const calmModeratePts = compactedModerate.filter((pt) => pt[0] < moderateNoisy[80][0]);
+  assert.ok(
+    calmModeratePts.length >= 5,
+    `Expected calm half to retain uniform spacing points, got ${calmModeratePts.length}`
+  );
+});

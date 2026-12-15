@@ -429,35 +429,55 @@ export function compactRecentPoints(rawPoints, nowMs = Date.now(), maxPoints = M
   }
 
   const sorted = Array.from(byTs.values()).sort((a, b) => a[0] - b[0]);
+  if (maxPoints <= 0) return [];
+  if (maxPoints === 1) return sorted.length > 0 ? [sorted[sorted.length - 1]] : [];
   if (sorted.length <= maxPoints) {
     return sorted;
   }
 
   // Always preserve first, last, and any bonus-reset upward jump (>= 5% in remWeeklyPct) + its predecessor
   const keepIndices = new Set([0, sorted.length - 1]);
+  const followUpCandidates = [];
+  const snapBackCandidates = [];
+
   for (let i = 1; i < sorted.length; i += 1) {
     const prevWk = sorted[i - 1][2];
     const currWk = sorted[i][2];
-    if (prevWk !== null && currWk !== null && currWk - prevWk >= 5) {
+    if (prevWk === null || currWk === null) continue;
+    const delta = currWk - prevWk;
+    if (delta >= 5) {
       keepIndices.add(i - 1);
       keepIndices.add(i);
+      if (i + 1 < sorted.length) {
+        followUpCandidates.push(i + 1);
+      }
+    } else if (delta <= -15) {
+      snapBackCandidates.push(i - 1, i);
     }
   }
 
   if (keepIndices.size > maxPoints) {
-    // Prioritize jump points + endpoints if an abnormal stream had >24 jumps in 24h
-    const jumpOnly = new Set([0, sorted.length - 1]);
-    for (let i = 1; i < sorted.length; i += 1) {
-      const prevWk = sorted[i - 1][2];
-      const currWk = sorted[i][2];
-      if (prevWk !== null && currWk !== null && currWk - prevWk >= 5) {
-        jumpOnly.add(i - 1);
-        jumpOnly.add(i);
-      }
-    }
-    const ordered = Array.from(jumpOnly).sort((a, b) => a - b);
-    const trimmed = ordered.slice(ordered.length - maxPoints);
-    return trimmed.map((idx) => sorted[idx]);
+    // Prioritize endpoints + most recent jump points if an abnormal stream had >24 jumps in 24h
+    const jumpOnly = Array.from(keepIndices)
+      .filter((idx) => idx !== 0 && idx !== sorted.length - 1)
+      .sort((a, b) => a - b);
+    const trimmedJumps = maxPoints > 2 ? jumpOnly.slice(-(maxPoints - 2)) : [];
+    const finalIndices = new Set([0, sorted.length - 1, ...trimmedJumps]);
+    return Array.from(finalIndices)
+      .sort((a, b) => a - b)
+      .map((idx) => sorted[idx]);
+  }
+
+  // Reserve a floor for uniform spacing so noisy oscillations cannot starve the 24h curve
+  const spacingReserve = Math.min(8, Math.floor(maxPoints / 4));
+  const followUpLimit = Math.max(keepIndices.size, maxPoints - spacingReserve);
+
+  // Preserve immediate post-jump follow-ups first, then sharp downward snap-backs (newest first)
+  for (let j = followUpCandidates.length - 1; j >= 0 && keepIndices.size < followUpLimit; j -= 1) {
+    keepIndices.add(followUpCandidates[j]);
+  }
+  for (let j = snapBackCandidates.length - 1; j >= 0 && keepIndices.size < followUpLimit; j -= 1) {
+    keepIndices.add(snapBackCandidates[j]);
   }
 
   // Fill remaining slots evenly across the full array
