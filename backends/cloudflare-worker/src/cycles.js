@@ -12,6 +12,11 @@ import {
 const SHARED_MEMBER_ID = '__shared__';
 const DRIFT_TOLERANCE_MS = 3600000; // 1 hour
 const MAX_FUTURE_RESET_MS = 300000; // 5 minutes
+export const BONUS_RESET_CONFIRM_MS = 180000; // 3 minutes sustained elevation to confirm bonus reset
+const SNAPBACK_MAX_TOLERANCE_PCT = 2; // <= prePct + min(2, jumpGain * 0.25) counts as snap-back
+const PENDING_BONUS_RESET_MAX_AGE_MS = 86400000; // 24 hours (matches recent_points window)
+const PENDING_BONUS_RESET_PREFIX = 'pending_bonus_reset:';
+const CYCLE_UNDO_FLOOR_PREFIX = 'cycle_undo_floor:';
 
 function isMissingSnapshotColErr(err) {
   return /no such column.*weights_snapshot_json/i.test(String(err?.message || err));
@@ -95,20 +100,220 @@ export async function ensureActiveCycle(
   return active;
 }
 
-function normalizeRecentPoints(points) {
+function cycleStateKey(prefix, scopeType, memberId, poolKey) {
+  return `${prefix}${scopeType}:${memberId}:${poolKey}`;
+}
+
+function parsePendingBonusReset(rawValue) {
+  if (typeof rawValue !== 'string' || !rawValue) return null;
+  try {
+    const obj = JSON.parse(rawValue);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    if (
+      !Number.isSafeInteger(obj.activeCycleId) ||
+      !Number.isSafeInteger(obj.preTsMs) ||
+      obj.preTsMs <= 0 ||
+      !Number.isSafeInteger(obj.jumpTsMs) ||
+      obj.jumpTsMs <= obj.preTsMs ||
+      typeof obj.prePct !== 'number' ||
+      !Number.isFinite(obj.prePct) ||
+      obj.prePct < 0 ||
+      obj.prePct > 100 ||
+      typeof obj.jumpPct !== 'number' ||
+      !Number.isFinite(obj.jumpPct) ||
+      obj.jumpPct < 0 ||
+      obj.jumpPct > 100
+    ) {
+      return null;
+    }
+    return {
+      activeCycleId: obj.activeCycleId,
+      preTsMs: obj.preTsMs,
+      prePct: obj.prePct,
+      jumpTsMs: obj.jumpTsMs,
+      jumpPct: obj.jumpPct,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function loadCycleGuardState(db, scopeType, memberId, poolKey) {
+  const pendingKey = cycleStateKey(PENDING_BONUS_RESET_PREFIX, scopeType, memberId, poolKey);
+  const undoFloorKey = cycleStateKey(CYCLE_UNDO_FLOOR_PREFIX, scopeType, memberId, poolKey);
+  try {
+    const res = await db
+      .prepare('SELECT key, value FROM app_settings WHERE key IN (?, ?)')
+      .bind(pendingKey, undoFloorKey)
+      .all();
+    let pending = null;
+    let hasPendingRow = false;
+    let undoFloorMs = 0;
+    for (const row of res?.results || []) {
+      if (row.key === pendingKey) {
+        hasPendingRow = true;
+        pending = parsePendingBonusReset(row.value);
+      } else if (row.key === undoFloorKey) {
+        const parsed = Number(row.value);
+        if (Number.isSafeInteger(parsed) && parsed > 0) {
+          undoFloorMs = parsed;
+        }
+      }
+    }
+    return { pendingKey, undoFloorKey, pending, hasPendingRow, undoFloorMs };
+  } catch {
+    return { pendingKey, undoFloorKey, pending: null, hasPendingRow: false, undoFloorMs: 0 };
+  }
+}
+
+async function savePendingBonusReset(db, pendingKey, pending, nowMs) {
+  try {
+    await db
+      .prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .bind(pendingKey, JSON.stringify(pending), nowMs)
+      .run();
+  } catch {
+    // Best-effort persistence if app_settings is unavailable
+  }
+}
+
+async function clearPendingBonusReset(db, pendingKey) {
+  try {
+    await db.prepare('DELETE FROM app_settings WHERE key = ?').bind(pendingKey).run();
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+function normalizeRecentPoints(points, maxTsMs = Infinity) {
   if (!Array.isArray(points) || points.length === 0) return [];
-  const valid = [];
+  const byTs = new Map();
   for (const pt of points) {
     if (!Array.isArray(pt) || pt.length < 3) continue;
     const ts = pt[0];
     const rem5h = pt[1];
     const remWeekly = pt[2];
     if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) continue;
-    if (typeof remWeekly !== 'number' || !Number.isFinite(remWeekly)) continue;
-    valid.push([ts, rem5h, remWeekly]);
+    if (ts > maxTsMs) continue;
+    if (
+      typeof remWeekly !== 'number' ||
+      !Number.isFinite(remWeekly) ||
+      remWeekly < 0 ||
+      remWeekly > 100
+    ) {
+      continue;
+    }
+    byTs.set(ts, [ts, rem5h, remWeekly]);
   }
-  valid.sort((a, b) => a[0] - b[0]);
-  return valid;
+  return Array.from(byTs.values()).sort((a, b) => a[0] - b[0]);
+}
+
+function buildObservationSeries(pts, prev, incoming, pending = null) {
+  const byTs = new Map();
+
+  // 1. Seed deferred tail-jump anchor if still valid for this active cycle
+  if (pending) {
+    byTs.set(pending.preTsMs, pending.prePct);
+    byTs.set(pending.jumpTsMs, pending.jumpPct);
+  }
+
+  // 2. Seed prior persisted snapshot if strictly older than incoming
+  if (
+    prev &&
+    typeof prev.observed_at_ms === 'number' &&
+    Number.isFinite(prev.observed_at_ms) &&
+    prev.observed_at_ms > 0 &&
+    prev.observed_at_ms < incoming.observed_at_ms &&
+    typeof prev.remaining_weekly_pct === 'number' &&
+    Number.isFinite(prev.remaining_weekly_pct) &&
+    prev.remaining_weekly_pct >= 0 &&
+    prev.remaining_weekly_pct <= 100
+  ) {
+    byTs.set(prev.observed_at_ms, prev.remaining_weekly_pct);
+  }
+
+  // 3. Overlay local recent_points (granular history supersedes prev/pending on exact ts match)
+  for (const pt of pts) {
+    byTs.set(pt[0], pt[2]);
+  }
+
+  // 4. Authoritative latest observation always caps the series at incoming.observed_at_ms
+  byTs.set(incoming.observed_at_ms, incoming.remaining_weekly_pct);
+
+  return Array.from(byTs.entries()).sort((a, b) => a[0] - b[0]);
+}
+
+/**
+ * Scans chronological `[tsMs, remWeeklyPct]` points for bonus early reset jumps
+ * within `[minJumpTsMs, maxJumpTsMs]`. Rejects transient spikes that snap back
+ * to `<= prePct + min(2, jumpGain * 0.25)` before staying elevated for `confirmMs`,
+ * and defers unconfirmed tail jumps (`< confirmMs` elapsed) as `{ status: 'pending' }`.
+ */
+export function analyzeBonusResetSeries(
+  series,
+  { minJumpTsMs, maxJumpTsMs, confirmMs = BONUS_RESET_CONFIRM_MS },
+) {
+  if (!Array.isArray(series) || series.length < 2) {
+    return { status: 'none' };
+  }
+
+  let latestPending = null;
+
+  for (let i = 1; i < series.length; i += 1) {
+    const [prevTs, prePct] = series[i - 1];
+    const [jumpTs, jumpPct] = series[i];
+    if (jumpTs < minJumpTsMs) continue;
+    if (jumpTs > maxJumpTsMs) break;
+    if (!isBonusResetJump(prePct, jumpPct)) continue;
+
+    const jumpGain = jumpPct - prePct;
+    const snapbackCeiling = prePct + Math.min(SNAPBACK_MAX_TOLERANCE_PCT, jumpGain * 0.25);
+
+    let maxElevatedTs = jumpTs;
+    let snappedBack = false;
+    let confirmed = false;
+
+    for (let k = i + 1; k < series.length; k += 1) {
+      const [tsK, pctK] = series[k];
+      if (pctK <= snapbackCeiling) {
+        snappedBack = true;
+        break;
+      }
+      maxElevatedTs = tsK;
+      if (maxElevatedTs - jumpTs >= confirmMs) {
+        confirmed = true;
+        break;
+      }
+    }
+
+    if (confirmed) {
+      return {
+        status: 'confirmed',
+        cycleStartMs: jumpTs,
+        prevRemainingPct: prePct,
+        newRemainingPct: jumpPct,
+        prevTsMs: prevTs,
+        confirmedAtMs: maxElevatedTs,
+      };
+    }
+
+    if (!snappedBack) {
+      latestPending = {
+        jumpTsMs: jumpTs,
+        prevRemainingPct: prePct,
+        newRemainingPct: jumpPct,
+        prevTsMs: prevTs,
+      };
+    }
+  }
+
+  if (latestPending) {
+    return { status: 'pending', ...latestPending };
+  }
+  return { status: 'none' };
 }
 
 /**
@@ -181,6 +386,20 @@ export async function evaluateAutoCycleTransition(
   let newRemainingPct = incoming.remaining_weekly_pct;
   let note = null;
 
+  const guardState = await loadCycleGuardState(db, scopeType, memberId, poolKey);
+  const minJumpTsMs = Math.max(activeCycle.cycle_start_ms + COOLDOWN_MS, guardState.undoFloorMs + 1);
+  const validPending =
+    guardState.pending &&
+    guardState.pending.activeCycleId === activeCycle.cycle_id &&
+    guardState.pending.jumpTsMs >= minJumpTsMs &&
+    guardState.pending.jumpTsMs <= incoming.observed_at_ms &&
+    incoming.observed_at_ms - guardState.pending.jumpTsMs <= PENDING_BONUS_RESET_MAX_AGE_MS
+      ? guardState.pending
+      : null;
+
+  let nextPendingToSave = null;
+  let shouldClearPending = guardState.hasPendingRow && !validPending;
+
   // Rule 2: Scheduled Reset
   const prevResetMs = prev.reset_weekly_ms;
   const incomingResetMs = incoming.reset_weekly_ms;
@@ -205,52 +424,71 @@ export async function evaluateAutoCycleTransition(
       newCycleStartMs = incoming.observed_at_ms;
     }
     note = '周额度定时重置';
+    if (guardState.hasPendingRow) {
+      shouldClearPending = true;
+    }
   } else {
-    // Rule 3: Bonus Early Reset
-    const pts = normalizeRecentPoints(incoming.recent_points);
+    // Rule 3: Bonus Early Reset (with transient spike & tail-spike confirmation guard)
+    const hasRawRecentPoints = Array.isArray(incoming.recent_points) && incoming.recent_points.length > 0;
+    const pts = normalizeRecentPoints(incoming.recent_points, incoming.observed_at_ms);
 
-    if (isBonusResetJump(prev.remaining_weekly_pct, incoming.remaining_weekly_pct)) {
-      openReason = 'bonus_early_reset';
-      newCycleStartMs = incoming.observed_at_ms;
-      note = '检测到周额度提前重置 (Bonus Reset)';
-
-      // Pinpoint exact transition timestamp using recent_points
-      for (let i = 1; i < pts.length; i += 1) {
-        const pPrev = pts[i - 1];
-        const pCurr = pts[i];
-        if (pCurr[0] <= activeCycle.cycle_start_ms + COOLDOWN_MS) continue;
-        if (pCurr[0] > incoming.observed_at_ms) break;
-        const bigJump = pCurr[2] - pPrev[2] >= 15;
-        const topOut = pPrev[2] <= 95 && pCurr[2] >= 99;
-        if (bigJump || topOut) {
-          newCycleStartMs = pCurr[0];
-          prevRemainingPct = pPrev[2];
-          newRemainingPct = pCurr[2];
-          break;
-        }
+    if (!hasRawRecentPoints && !validPending) {
+      // Backward compatibility for minimal/legacy callers that omit recent_points
+      if (
+        incoming.observed_at_ms >= minJumpTsMs &&
+        isBonusResetJump(prev.remaining_weekly_pct, incoming.remaining_weekly_pct)
+      ) {
+        openReason = 'bonus_early_reset';
+        newCycleStartMs = incoming.observed_at_ms;
+        note = '检测到周额度提前重置 (Bonus Reset)';
       }
-    } else if (pts.length >= 2) {
-      // Check for bonus reset masked by heavy usage right after the reset
-      for (let i = 1; i < pts.length; i += 1) {
-        const pPrev = pts[i - 1];
-        const pCurr = pts[i];
-        if (pPrev[0] < prev.observed_at_ms) continue;
-        if (pCurr[0] <= prev.observed_at_ms) continue;
-        if (pCurr[0] < activeCycle.cycle_start_ms + COOLDOWN_MS) continue;
-        if (pCurr[0] > incoming.observed_at_ms) break;
-        if (isBonusResetJump(pPrev[2], pCurr[2])) {
-          openReason = 'bonus_early_reset';
-          newCycleStartMs = pCurr[0];
-          prevRemainingPct = pPrev[2];
-          newRemainingPct = pCurr[2];
-          note = '检测到周额度提前重置 (Bonus Reset)';
-          break;
+    } else {
+      const series = buildObservationSeries(pts, prev, incoming, validPending);
+      const analysis = analyzeBonusResetSeries(series, {
+        minJumpTsMs,
+        maxJumpTsMs: incoming.observed_at_ms,
+      });
+
+      if (analysis.status === 'confirmed') {
+        openReason = 'bonus_early_reset';
+        newCycleStartMs = analysis.cycleStartMs;
+        prevRemainingPct = analysis.prevRemainingPct;
+        newRemainingPct = analysis.newRemainingPct;
+        note = '检测到周额度提前重置 (Bonus Reset)';
+        if (guardState.hasPendingRow) {
+          shouldClearPending = true;
         }
+      } else if (analysis.status === 'pending') {
+        const candidate = {
+          activeCycleId: activeCycle.cycle_id,
+          preTsMs: analysis.prevTsMs,
+          prePct: analysis.prevRemainingPct,
+          jumpTsMs: analysis.jumpTsMs,
+          jumpPct: analysis.newRemainingPct,
+        };
+        const unchanged =
+          validPending &&
+          validPending.activeCycleId === candidate.activeCycleId &&
+          validPending.preTsMs === candidate.preTsMs &&
+          validPending.prePct === candidate.prePct &&
+          validPending.jumpTsMs === candidate.jumpTsMs &&
+          validPending.jumpPct === candidate.jumpPct;
+        if (!unchanged) {
+          nextPendingToSave = candidate;
+          shouldClearPending = false;
+        }
+      } else if (guardState.hasPendingRow) {
+        shouldClearPending = true;
       }
     }
   }
 
   if (!openReason) {
+    if (nextPendingToSave) {
+      await savePendingBonusReset(db, guardState.pendingKey, nextPendingToSave, nowMs);
+    } else if (shouldClearPending) {
+      await clearPendingBonusReset(db, guardState.pendingKey);
+    }
     await syncExpectedResetIfMinorDrift();
     return null;
   }
@@ -291,12 +529,17 @@ export async function evaluateAutoCycleTransition(
         nowMs,
       );
 
+  const pendingCleanupStmts = shouldClearPending
+    ? [db.prepare('DELETE FROM app_settings WHERE key = ?').bind(guardState.pendingKey)]
+    : [];
+
   try {
     await db.batch([
       db
         .prepare('UPDATE quota_cycles SET cycle_end_ms = ?, weights_snapshot_json = ? WHERE cycle_id = ?')
         .bind(newCycleStartMs, weightsSnapshotJson, activeCycle.cycle_id),
       insertNewCycleStmt(),
+      ...pendingCleanupStmts,
     ]);
   } catch (err) {
     if (!isMissingSnapshotColErr(err)) throw err;
@@ -305,6 +548,7 @@ export async function evaluateAutoCycleTransition(
         .prepare('UPDATE quota_cycles SET cycle_end_ms = ? WHERE cycle_id = ?')
         .bind(newCycleStartMs, activeCycle.cycle_id),
       insertNewCycleStmt(),
+      ...pendingCleanupStmts,
     ]);
   }
 
@@ -478,6 +722,11 @@ export async function handleManualCycleReset(request, env, nowMs = Date.now()) {
           nowMs,
         ),
       );
+      list.push(
+        env.DB.prepare('DELETE FROM app_settings WHERE key = ?').bind(
+          cycleStateKey(PENDING_BONUS_RESET_PREFIX, scopeType, targetMemberId, plan.poolKey),
+        ),
+      );
     }
     return list;
   };
@@ -521,7 +770,7 @@ export async function handleManualCycleReset(request, env, nowMs = Date.now()) {
 /**
  * POST /api/v1/cycles/undo (Admin-authenticated)
  */
-export async function handleManualCycleUndo(request, env) {
+export async function handleManualCycleUndo(request, env, nowMs = Date.now()) {
   const parsed = await readJsonBody(request, 16 * 1024);
   if (!parsed.ok) return parsed.response;
   const body = parsed.data;
@@ -547,7 +796,7 @@ export async function handleManualCycleUndo(request, env) {
   }
 
   const activeCycle = await env.DB.prepare(
-    `SELECT cycle_id, cycle_number, open_reason
+    `SELECT cycle_id, cycle_number, cycle_start_ms, open_reason
      FROM quota_cycles
      WHERE scope_type = ? AND member_id = ? AND pool_key = ? AND cycle_end_ms IS NULL`,
   )
@@ -576,6 +825,26 @@ export async function handleManualCycleUndo(request, env) {
     return errorResponse(409, 'CONFLICT', 'No preceding cycle available to restore');
   }
 
+  const guardState = await loadCycleGuardState(env.DB, scopeType, targetMemberId, poolKey);
+  const cleanupStmts = [
+    env.DB.prepare('DELETE FROM app_settings WHERE key = ?').bind(guardState.pendingKey),
+  ];
+  const undoFloorCandidate = Math.max(Number(activeCycle.cycle_start_ms) || 0, Number(nowMs) || 0);
+  if (
+    activeCycle.open_reason === 'bonus_early_reset' &&
+    Number.isSafeInteger(undoFloorCandidate) &&
+    undoFloorCandidate > guardState.undoFloorMs
+  ) {
+    cleanupStmts.push(
+      env.DB
+        .prepare(
+          `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        )
+        .bind(guardState.undoFloorKey, String(undoFloorCandidate), nowMs),
+    );
+  }
+
   // Delete active cycle first to preserve partial unique index idx_cycles_one_active
   try {
     await env.DB.batch([
@@ -583,6 +852,7 @@ export async function handleManualCycleUndo(request, env) {
       env.DB
         .prepare('UPDATE quota_cycles SET cycle_end_ms = NULL, weights_snapshot_json = NULL WHERE cycle_id = ?')
         .bind(prevCycle.cycle_id),
+      ...cleanupStmts,
     ]);
   } catch (err) {
     if (!isMissingSnapshotColErr(err)) throw err;
@@ -591,6 +861,7 @@ export async function handleManualCycleUndo(request, env) {
       env.DB.prepare('UPDATE quota_cycles SET cycle_end_ms = NULL WHERE cycle_id = ?').bind(
         prevCycle.cycle_id,
       ),
+      ...cleanupStmts,
     ]);
   }
 

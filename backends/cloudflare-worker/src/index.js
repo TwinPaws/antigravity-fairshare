@@ -137,7 +137,7 @@ export async function handleRequest(request, env, ctx = null, options = {}) {
         }
         const admin = await requireAdmin(request, env, nowMs);
         if (!admin.ok) return admin.response;
-        return await handleManualCycleUndo(request, env);
+        return await handleManualCycleUndo(request, env, nowMs);
       }
 
       // Admin-only management endpoints (/api/v1/admin/*)
