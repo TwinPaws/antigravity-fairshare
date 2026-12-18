@@ -161,8 +161,10 @@ test('classifyPoolKey maps catalog family and unpriced fallbacks accurately', ()
 
   // Unpriced heuristics
   assert.equal(classifyPoolKey(null, 'gemini-4-argon-high', null), 'gemini');
+  assert.equal(classifyPoolKey(null, 'helium-4-high', null), 'gemini');
   assert.equal(classifyPoolKey(null, 'orchestrator-carbon', null), 'gemini');
   assert.equal(classifyPoolKey(null, 'claude-opus-4-6', null), 'claude_gpt');
+  assert.equal(classifyPoolKey(null, 'fable-5.2-max', null), 'claude_gpt');
   assert.equal(classifyPoolKey(null, 'gpt-5-codex', null), 'claude_gpt');
   assert.equal(classifyPoolKey(null, 'o3-mini', null), 'claude_gpt');
   assert.equal(classifyPoolKey(null, 'custom-local-llama', 'ollama'), 'other');
@@ -264,6 +266,15 @@ test('resolveModelSeriesKey normalizes human labels, model IDs, aliases, and eff
     ['gemini-pro-orchestrator', 'orchestrator-carbon'],
     ['gemini-pro-orchestrator-neon', 'orchestrator-neon'],
     ['gemini-pro-orchestrator-argon', 'orchestrator-argon'],
+    ['Gemini Helium', 'gemini-4-helium'],
+    ['Gemini Helium (High)', 'gemini-4-helium'],
+    ['gemini-helium-high', 'gemini-4-helium'],
+    ['gemini-4-helium-max', 'gemini-4-helium'],
+    ['Claude Fable 5.2 (Max)', 'claude-fable-5-2'],
+    ['claude-fable-5-2-max', 'claude-fable-5-2'],
+    ['Orchestrator (Opus 5.5)', 'orchestrator-opus-5-5'],
+    ['orchestrator-claude-opus-5-5', 'orchestrator-opus-5-5'],
+    ['claude-opus-5-5-orchestrator', 'orchestrator-opus-5-5'],
     // Guard: do not strip suffix if remaining length < 3
     ['ab-high', 'ab-high'],
     ['', ''],

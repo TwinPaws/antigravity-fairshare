@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 
 const GEMINI_FALLBACK_RE =
-  /gemini|orchestrator-(carbon|argon|neon)|(^|[^a-z])(carbon|argon|neon|hydrogen|helix)/i;
+  /gemini|orchestrator-(carbon|argon|neon)|(^|[^a-z])(carbon|argon|neon|hydrogen|helium|helix)/i;
 const CLAUDE_GPT_FALLBACK_RE =
-  /claude|opus|sonnet|haiku|gpt|(^|[^a-z])o[134]-|openai|anthropic/i;
+  /claude|opus|sonnet|haiku|fable|gpt|(^|[^a-z])o[134]-|openai|anthropic/i;
 
 const TRAILING_MODE_PAREN_RE =
   /\s*\((?:extra[\s-]*low|xhigh|high|medium|low|minimal|max|thinking|preview|fast)\)\s*$/i;
@@ -11,6 +11,9 @@ const MODEL_SERIES_ALIASES = new Map([
   ['gemini-pro-orchestrator', 'orchestrator-carbon'],
   ['gemini-pro-orchestrator-neon', 'orchestrator-neon'],
   ['gemini-pro-orchestrator-argon', 'orchestrator-argon'],
+  ['gemini-helium', 'gemini-4-helium'],
+  ['orchestrator-claude-opus-5-5', 'orchestrator-opus-5-5'],
+  ['claude-opus-5-5-orchestrator', 'orchestrator-opus-5-5'],
 ]);
 const SERIES_SUFFIX_RE =
   /-(?:extra-low|tiered|xhigh|high|medium|low|minimal|max|thinking|preview|worker-agy)$/;
@@ -43,6 +46,11 @@ export function resolveModelSeriesKey(rawModelOrLabel) {
     const stripped = s.replace(SERIES_SUFFIX_RE, '');
     if (stripped.length < 3) break;
     s = stripped;
+  }
+
+  const postAliased = MODEL_SERIES_ALIASES.get(s);
+  if (postAliased) {
+    s = postAliased;
   }
 
   return s;

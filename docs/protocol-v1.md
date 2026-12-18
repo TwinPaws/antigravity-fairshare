@@ -141,8 +141,8 @@ The local collector runs on **Node.js >= 22.5** (pure ESM, **0 npm dependencies*
      - `"Gemini"` -> `"gemini"`
      - `"Claude"` or `"GPT"` -> `"claude_gpt"`
    - Fallback heuristic when unpriced (case-insensitive on `modelId` / `apiProvider`):
-     - Matches `/gemini|orchestrator-(carbon|argon|neon)|^carbon|^argon|^neon|^hydrogen|^helix/` -> `"gemini"`
-     - Matches `/claude|opus|sonnet|haiku|gpt|^o[134]-|openai|anthropic/` -> `"claude_gpt"`
+     - Matches `/gemini|orchestrator-(carbon|argon|neon)|(^|[^a-z])(carbon|argon|neon|hydrogen|helium|helix)/i` -> `"gemini"`
+     - Matches `/claude|opus|sonnet|haiku|fable|gpt|(^|[^a-z])o[134]-|openai|anthropic/i` -> `"claude_gpt"`
      - Otherwise -> `"other"`
 
 ### 2.4 Quota Snapshot Extraction (`account_quota_history.json`)
@@ -1083,10 +1083,13 @@ Updates group runtime settings (`tracking_start_ms` positive integer ms, `pool_m
 Shared identically by Collector (`collector/lib/pricing.mjs`) and Worker (`backends/cloudflare-worker/src/utils.js`) to align human labels (e.g. `"Gemini 4 Carbon (High)"`, `"Claude Opus 5.5"`, `"Orchestrator (Carbon)"`) and canonical `model_id` strings (e.g. `"gemini-4-carbon-high"`, `"claude-opus-5-5-high"`, `"gemini-4-hydrogen-tiered-high"`, `"gemini-pro-orchestrator"`):
 1. Trim whitespace and iteratively strip trailing thinking/mode parenthetical suffixes matching `/\s*\((?:extra[\s-]*low|xhigh|high|medium|low|minimal|max|thinking|preview|fast)\)\s*$/i` (preserving model variant tags such as `(Carbon)` in `"Orchestrator (Carbon)"`).
 2. Lowercase, replace runs of non-`[a-z0-9]` characters (spaces, `.`, `_`, `(`, `)`) with a single `-`, and trim leading/trailing `-`.
-3. Normalize historical aliases:
+3. Normalize historical & catalog aliases (both before and after step 4 suffix stripping):
    - `gemini-pro-orchestrator` -> `orchestrator-carbon`
    - `gemini-pro-orchestrator-neon` -> `orchestrator-neon`
    - `gemini-pro-orchestrator-argon` -> `orchestrator-argon`
+   - `gemini-helium` -> `gemini-4-helium`
+   - `orchestrator-claude-opus-5-5` -> `orchestrator-opus-5-5`
+   - `claude-opus-5-5-orchestrator` -> `orchestrator-opus-5-5`
 4. Iteratively strip trailing tier/effort suffixes matching `/-(?:extra-low|tiered|xhigh|high|medium|low|minimal|max|thinking|preview|worker-agy)$/` only while the remaining string length is `>= 3`.
 
 ### 8.2 Schema & Cross-Device Median Aggregation

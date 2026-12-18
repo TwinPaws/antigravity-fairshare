@@ -46,6 +46,9 @@ const MODEL_SERIES_ALIASES = Object.freeze({
   'gemini-pro-orchestrator': 'orchestrator-carbon',
   'gemini-pro-orchestrator-neon': 'orchestrator-neon',
   'gemini-pro-orchestrator-argon': 'orchestrator-argon',
+  'gemini-helium': 'gemini-4-helium',
+  'orchestrator-claude-opus-5-5': 'orchestrator-opus-5-5',
+  'claude-opus-5-5-orchestrator': 'orchestrator-opus-5-5',
 });
 
 export const SECURITY_HEADERS = Object.freeze({
