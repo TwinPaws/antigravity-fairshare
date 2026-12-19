@@ -378,10 +378,10 @@ Used by `agy-family-doctor.mjs`, platform updaters, and collector auto-update to
      - Auto-calibration skips any pool where both `eq_full_5h_usd` and `eq_full_weekly_usd` are present and `eq_full_weekly_usd < eq_full_5h_usd`.
 2. **Non-destructive hourly upsert** (CRITICAL for ephemeral Colab & partial windows):
    - ONLY touch `(bucket_start_ms, member_id, device_id)` rows explicitly present in `hourly[]`. Never delete hours omitted from `hourly[]`.
-   - For each hour in `hourly[]`, inside the D1 `db.batch()`:
-     - `INSERT INTO device_hourly_usage ... ON CONFLICT(bucket_start_ms, member_id, device_id) DO UPDATE SET ...`
-     - `DELETE FROM device_hourly_models WHERE bucket_start_ms = ? AND member_id = ? AND device_id = ?`
-     - `INSERT INTO device_hourly_models ...` for each model in `hour.models[]`.
+   - Prefetch existing `device_hourly_usage` and `device_hourly_models` rows for `(member_id, device_id)` across `[min(bucket_start_ms), max(bucket_start_ms)]` and diff against incoming data to conserve D1 `rows_written`:
+     - Skip unchanged `device_hourly_usage` and `device_hourly_models` rows completely (0 writes).
+     - For mutated hours/models, emit `INSERT ... ON CONFLICT DO UPDATE` (omitting unchanged indexed columns `report_date`/`pool_key` on in-place updates) and surgical `DELETE FROM device_hourly_models WHERE bucket_start_ms = ? AND member_id = ? AND device_id = ? AND model_id = ?` only for removed `model_id`s.
+     - `hours_upserted` and `models_upserted` in the response reflect the actual mutated counts (`0` on identical replays).
 3. **Device heartbeat**: Upsert `devices` with `last_seen_at = serverNowMs`.
 4. **Monotonic Quota & Auto-Cycle Evaluation** (when `quota_snapshot != null`):
    - Self-heal: any existing `shared_quota_state`, `member_quota_snapshots`, or `pool_capacity_state` row whose `observed_at_ms` / `auto_observed_at_ms > serverNowMs + MAX_CLOCK_SKEW_MS` is treated as stale so the next fresh snapshot overwrites it.

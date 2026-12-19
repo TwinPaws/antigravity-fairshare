@@ -36,6 +36,82 @@ const MAX_RECENT_POINTS = 100;
 const MAX_MODEL_MULTIPLIERS = 32;
 const MIN_MULTIPLIER_SAMPLES = 5;
 const BATCH_STMT_CHUNK_LIMIT = 450;
+const FLOAT_EPSILON = 1e-12;
+const MODEL_MULTIPLIER_HEARTBEAT_MS = 6 * HOUR_MS;
+
+function numbersEqual(a, b) {
+  if (a === null || a === undefined) return b === null || b === undefined;
+  if (b === null || b === undefined) return false;
+  return Math.abs(Number(a) - Number(b)) <= FLOAT_EPSILON;
+}
+
+function nullableValuesEqual(a, b) {
+  if (a === null || a === undefined) return b === null || b === undefined;
+  if (b === null || b === undefined) return false;
+  return a === b;
+}
+
+function hourlyUsageUnchanged(existing, incoming) {
+  if (!existing) return false;
+  return (
+    existing.bucket_hour === incoming.bucket_hour &&
+    existing.report_date === incoming.report_date &&
+    Number(existing.calls) === incoming.totals.calls &&
+    Number(existing.sessions) === incoming.totals.sessions &&
+    Number(existing.input_tokens) === incoming.totals.input_tokens &&
+    Number(existing.cache_read_tokens) === incoming.totals.cache_read_tokens &&
+    Number(existing.output_tokens) === incoming.totals.output_tokens &&
+    Number(existing.thinking_tokens) === incoming.totals.thinking_tokens &&
+    Number(existing.total_tokens) === incoming.totals.total_tokens &&
+    numbersEqual(existing.cost_usd, incoming.totals.cost_usd) &&
+    numbersEqual(existing.saved_cost_usd, incoming.totals.saved_cost_usd) &&
+    Number(existing.unpriced_calls) === incoming.totals.unpriced_calls
+  );
+}
+
+function hourlyModelUnchanged(existing, bucketHour, reportDate, incomingModel) {
+  if (!existing) return false;
+  return (
+    existing.bucket_hour === bucketHour &&
+    existing.report_date === reportDate &&
+    existing.model_short === incomingModel.model_short &&
+    existing.pool_key === incomingModel.pool_key &&
+    Number(existing.calls) === incomingModel.calls &&
+    Number(existing.input_tokens) === incomingModel.input_tokens &&
+    Number(existing.cache_read_tokens) === incomingModel.cache_read_tokens &&
+    Number(existing.output_tokens) === incomingModel.output_tokens &&
+    Number(existing.thinking_tokens) === incomingModel.thinking_tokens &&
+    Number(existing.total_tokens) === incomingModel.total_tokens &&
+    numbersEqual(existing.cost_usd, incomingModel.cost_usd) &&
+    numbersEqual(existing.saved_cost_usd, incomingModel.saved_cost_usd) &&
+    Number(existing.unpriced_calls) === incomingModel.unpriced_calls
+  );
+}
+
+function quotaSnapshotRowUnchanged(existing, incoming, { includeMember = false } = {}) {
+  if (!existing) return false;
+  return (
+    existing.pool_family === incoming.pool_family &&
+    numbersEqual(existing.remaining_5h_pct, incoming.remaining_5h_pct) &&
+    nullableValuesEqual(
+      existing.reset_5h_ms == null ? null : Number(existing.reset_5h_ms),
+      incoming.reset_5h_ms,
+    ) &&
+    numbersEqual(existing.remaining_weekly_pct, incoming.remaining_weekly_pct) &&
+    nullableValuesEqual(
+      existing.reset_weekly_ms == null ? null : Number(existing.reset_weekly_ms),
+      incoming.reset_weekly_ms,
+    ) &&
+    nullableValuesEqual(existing.tier_id, incoming.tier_id) &&
+    nullableValuesEqual(existing.tier_name, incoming.tier_name) &&
+    numbersEqual(existing.tier_multiplier, incoming.tier_multiplier) &&
+    nullableValuesEqual(existing.plan_name, incoming.plan_name) &&
+    Number(existing.is_stale) === incoming.is_stale &&
+    Number(existing.observed_at_ms) === incoming.observed_at_ms &&
+    existing.reported_by_device === incoming.reported_by_device &&
+    (!includeMember || existing.reported_by_member === incoming.reported_by_member)
+  );
+}
 
 /**
  * Clean v2 alert / webhook extension point (no-op in v1).
@@ -161,57 +237,131 @@ async function upsertAndRecomputeModelWeights(
   if (!Array.isArray(multipliers) || multipliers.length === 0) return;
 
   const futureSkewLimitMs = nowMs + MAX_CLOCK_SKEW_MS;
-  const deviceStmts = multipliers.map((item) =>
-    db
-      .prepare(
-        `INSERT INTO device_model_multipliers (
-           pool_key, series_key, member_id, device_id, model_label,
-           multiplier, samples, observed_at_ms, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(pool_key, series_key, member_id, device_id) DO UPDATE SET
-           model_label = excluded.model_label,
-           multiplier = excluded.multiplier,
-           samples = excluded.samples,
-           observed_at_ms = excluded.observed_at_ms,
-           updated_at = excluded.updated_at
-         WHERE excluded.observed_at_ms >= device_model_multipliers.observed_at_ms
-            OR device_model_multipliers.observed_at_ms > ?`,
-      )
-      .bind(
-        poolKey,
-        item.series_key,
-        memberId,
-        deviceId,
-        item.model_label,
-        item.multiplier,
-        item.samples,
-        observedAtMs,
-        nowMs,
-        futureSkewLimitMs,
-      ),
-  );
+  const recentCutoffMs = nowMs - MODEL_MULTIPLIER_WINDOW_MS;
 
   try {
-    await db.batch(deviceStmts);
+    const [allDeviceRowsRes, existingWeightsRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT series_key, member_id, device_id, model_label, multiplier, samples, observed_at_ms
+           FROM device_model_multipliers
+           WHERE pool_key = ?`,
+        )
+        .bind(poolKey)
+        .all(),
+      db
+        .prepare(
+          `SELECT series_key, model_label, auto_multiplier, auto_samples,
+                  auto_device_count, auto_observed_at_ms
+           FROM model_quota_weights
+           WHERE pool_key = ?`,
+        )
+        .bind(poolKey)
+        .all(),
+    ]);
 
-    const allDeviceRowsRes = await db
-      .prepare(
-        `SELECT series_key, model_label, multiplier, samples, observed_at_ms
-         FROM device_model_multipliers
-         WHERE pool_key = ?`,
-      )
-      .bind(poolKey)
-      .all();
+    const existingDeviceRows = (allDeviceRowsRes?.results || []).map((r) => ({ ...r }));
+    const deviceKey = (mId, dId, sk) => `${mId}\0${dId}\0${sk}`;
+    const existingByDeviceKey = new Map();
+    for (const row of existingDeviceRows) {
+      if (!row?.series_key) continue;
+      existingByDeviceKey.set(deviceKey(row.member_id, row.device_id, row.series_key), row);
+    }
+
+    const existingWeightBySeries = new Map();
+    for (const row of existingWeightsRes?.results || []) {
+      if (!row?.series_key) continue;
+      existingWeightBySeries.set(row.series_key, row);
+    }
+
+    const deviceStmts = [];
+    for (const item of multipliers) {
+      const k = deviceKey(memberId, deviceId, item.series_key);
+      const prev = existingByDeviceKey.get(k) || null;
+      const prevObs = prev ? Number(prev.observed_at_ms) : -1;
+      const prevFuture = prev && prevObs > futureSkewLimitMs;
+
+      // Monotonic guard: skip strictly older observations unless existing row is future-skewed
+      if (prev && !prevFuture && observedAtMs < prevObs) {
+        continue;
+      }
+
+      const valuesSame =
+        prev &&
+        !prevFuture &&
+        prev.model_label === item.model_label &&
+        numbersEqual(prev.multiplier, item.multiplier) &&
+        Number(prev.samples) === item.samples;
+
+      // Skip redundant writes when multiplier & samples are unchanged and freshness was recently confirmed
+      if (
+        valuesSame &&
+        prevObs >= recentCutoffMs &&
+        observedAtMs - prevObs < MODEL_MULTIPLIER_HEARTBEAT_MS
+      ) {
+        continue;
+      }
+
+      deviceStmts.push(
+        db
+          .prepare(
+            `INSERT INTO device_model_multipliers (
+               pool_key, series_key, member_id, device_id, model_label,
+               multiplier, samples, observed_at_ms, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(pool_key, series_key, member_id, device_id) DO UPDATE SET
+               model_label = excluded.model_label,
+               multiplier = excluded.multiplier,
+               samples = excluded.samples,
+               observed_at_ms = excluded.observed_at_ms,
+               updated_at = excluded.updated_at
+             WHERE excluded.observed_at_ms >= device_model_multipliers.observed_at_ms
+                OR device_model_multipliers.observed_at_ms > ?`,
+          )
+          .bind(
+            poolKey,
+            item.series_key,
+            memberId,
+            deviceId,
+            item.model_label,
+            item.multiplier,
+            item.samples,
+            observedAtMs,
+            nowMs,
+            futureSkewLimitMs,
+          ),
+      );
+
+      // Reflect the accepted upsert in the in-memory view so median recomputation needs no extra SELECT
+      const updatedRow = {
+        series_key: item.series_key,
+        member_id: memberId,
+        device_id: deviceId,
+        model_label: item.model_label,
+        multiplier: item.multiplier,
+        samples: item.samples,
+        observed_at_ms: observedAtMs,
+      };
+      if (prev) {
+        Object.assign(prev, updatedRow);
+      } else {
+        existingDeviceRows.push(updatedRow);
+        existingByDeviceKey.set(k, updatedRow);
+      }
+    }
+
+    if (deviceStmts.length > 0) {
+      await db.batch(deviceStmts);
+    }
 
     const bySeries = new Map();
-    for (const row of allDeviceRowsRes?.results || []) {
+    for (const row of existingDeviceRows) {
       const sk = row.series_key;
       if (!sk) continue;
       if (!bySeries.has(sk)) bySeries.set(sk, []);
       bySeries.get(sk).push(row);
     }
 
-    const recentCutoffMs = nowMs - MODEL_MULTIPLIER_WINDOW_MS;
     const weightStmts = [];
 
     for (const [seriesKey, rows] of bySeries.entries()) {
@@ -247,6 +397,17 @@ async function upsertAndRecomputeModelWeights(
         typeof bestLabelRow.model_label === 'string' && bestLabelRow.model_label.trim().length > 0
           ? bestLabelRow.model_label.trim().slice(0, 64)
           : seriesKey;
+
+      const prevWeight = existingWeightBySeries.get(seriesKey);
+      const weightUnchanged =
+        prevWeight &&
+        prevWeight.model_label === modelLabel &&
+        numbersEqual(prevWeight.auto_multiplier, autoMultiplier) &&
+        Number(prevWeight.auto_samples) === autoSamples &&
+        Number(prevWeight.auto_device_count) === chosenRows.length &&
+        Number(prevWeight.auto_observed_at_ms) === autoObservedAtMs;
+
+      if (weightUnchanged) continue;
 
       weightStmts.push(
         db
@@ -709,72 +870,215 @@ export async function handleIngest(request, env, ctx = null, nowMs = Date.now())
     device.sync_note,
   );
 
+  // Prefetch existing hourly + model rows in the incoming bucket range so unchanged
+  // historical hours skip all D1 writes (conserving the 100k/day D1 rows_written budget).
+  const existingUsageByBucket = new Map();
+  const existingModelsByBucket = new Map();
+  if (hourly.length > 0) {
+    let minBucketMs = hourly[0].bucket_start_ms;
+    let maxBucketMs = hourly[0].bucket_start_ms;
+    for (let i = 1; i < hourly.length; i += 1) {
+      const b = hourly[i].bucket_start_ms;
+      if (b < minBucketMs) minBucketMs = b;
+      if (b > maxBucketMs) maxBucketMs = b;
+    }
+
+    const [existingUsageRes, existingModelsRes] = await Promise.all([
+      env.DB.prepare(
+        `SELECT bucket_hour, bucket_start_ms, report_date,
+                calls, sessions, input_tokens, cache_read_tokens,
+                output_tokens, thinking_tokens, total_tokens,
+                cost_usd, saved_cost_usd, unpriced_calls
+         FROM device_hourly_usage
+         WHERE member_id = ? AND device_id = ?
+           AND bucket_start_ms >= ? AND bucket_start_ms <= ?`,
+      )
+        .bind(memberId, deviceId, minBucketMs, maxBucketMs)
+        .all(),
+      env.DB.prepare(
+        `SELECT bucket_hour, bucket_start_ms, report_date, model_id,
+                model_short, pool_key, calls, input_tokens,
+                cache_read_tokens, output_tokens, thinking_tokens,
+                total_tokens, cost_usd, saved_cost_usd, unpriced_calls
+         FROM device_hourly_models
+         WHERE member_id = ? AND device_id = ?
+           AND bucket_start_ms >= ? AND bucket_start_ms <= ?`,
+      )
+        .bind(memberId, deviceId, minBucketMs, maxBucketMs)
+        .all(),
+    ]);
+
+    for (const row of existingUsageRes?.results || []) {
+      existingUsageByBucket.set(Number(row.bucket_start_ms), row);
+    }
+    for (const row of existingModelsRes?.results || []) {
+      const b = Number(row.bucket_start_ms);
+      let mMap = existingModelsByBucket.get(b);
+      if (!mMap) {
+        mMap = new Map();
+        existingModelsByBucket.set(b, mMap);
+      }
+      mMap.set(row.model_id, row);
+    }
+  }
+
   let currentBatch = [deviceUpsertStmt];
+  let hoursUpserted = 0;
   let modelsUpserted = 0;
 
   for (const h of hourly) {
     const hourStmts = [];
-    hourStmts.push(
-      env.DB.prepare(
-        `INSERT INTO device_hourly_usage (
-           bucket_hour, bucket_start_ms, report_date, member_id, device_id,
-           calls, sessions, input_tokens, cache_read_tokens, output_tokens,
-           thinking_tokens, total_tokens, cost_usd, saved_cost_usd,
-           unpriced_calls, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(bucket_start_ms, member_id, device_id) DO UPDATE SET
-           bucket_hour = excluded.bucket_hour,
-           report_date = excluded.report_date,
-           calls = excluded.calls,
-           sessions = excluded.sessions,
-           input_tokens = excluded.input_tokens,
-           cache_read_tokens = excluded.cache_read_tokens,
-           output_tokens = excluded.output_tokens,
-           thinking_tokens = excluded.thinking_tokens,
-           total_tokens = excluded.total_tokens,
-           cost_usd = excluded.cost_usd,
-           saved_cost_usd = excluded.saved_cost_usd,
-           unpriced_calls = excluded.unpriced_calls,
-           updated_at = excluded.updated_at`,
-      ).bind(
-        h.bucket_hour,
-        h.bucket_start_ms,
-        h.report_date,
-        memberId,
-        deviceId,
-        h.totals.calls,
-        h.totals.sessions,
-        h.totals.input_tokens,
-        h.totals.cache_read_tokens,
-        h.totals.output_tokens,
-        h.totals.thinking_tokens,
-        h.totals.total_tokens,
-        h.totals.cost_usd,
-        h.totals.saved_cost_usd,
-        h.totals.unpriced_calls,
-        nowMs,
-      ),
-    );
+    const existingUsage = existingUsageByBucket.get(h.bucket_start_ms) || null;
+    const existingModelsMap = existingModelsByBucket.get(h.bucket_start_ms) || null;
+    let hourMutated = false;
 
-    // Replace per-model rows ONLY for this exact (bucket_start_ms, member_id, device_id) tuple
-    hourStmts.push(
-      env.DB.prepare(
-        `DELETE FROM device_hourly_models
-         WHERE bucket_start_ms = ? AND member_id = ? AND device_id = ?`,
-      ).bind(h.bucket_start_ms, memberId, deviceId),
-    );
+    if (!hourlyUsageUnchanged(existingUsage, h)) {
+      hourMutated = true;
+      const usageIndexColsUnchanged =
+        existingUsage &&
+        existingUsage.bucket_hour === h.bucket_hour &&
+        existingUsage.report_date === h.report_date;
+      // Omitting indexed columns (report_date) from DO UPDATE avoids rewriting
+      // idx_hourly_usage_date_member on in-place counter updates (1 row_written vs 2).
+      const usageSql = usageIndexColsUnchanged
+        ? `INSERT INTO device_hourly_usage (
+             bucket_hour, bucket_start_ms, report_date, member_id, device_id,
+             calls, sessions, input_tokens, cache_read_tokens, output_tokens,
+             thinking_tokens, total_tokens, cost_usd, saved_cost_usd,
+             unpriced_calls, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(bucket_start_ms, member_id, device_id) DO UPDATE SET
+             calls = excluded.calls,
+             sessions = excluded.sessions,
+             input_tokens = excluded.input_tokens,
+             cache_read_tokens = excluded.cache_read_tokens,
+             output_tokens = excluded.output_tokens,
+             thinking_tokens = excluded.thinking_tokens,
+             total_tokens = excluded.total_tokens,
+             cost_usd = excluded.cost_usd,
+             saved_cost_usd = excluded.saved_cost_usd,
+             unpriced_calls = excluded.unpriced_calls,
+             updated_at = excluded.updated_at`
+        : `INSERT INTO device_hourly_usage (
+             bucket_hour, bucket_start_ms, report_date, member_id, device_id,
+             calls, sessions, input_tokens, cache_read_tokens, output_tokens,
+             thinking_tokens, total_tokens, cost_usd, saved_cost_usd,
+             unpriced_calls, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(bucket_start_ms, member_id, device_id) DO UPDATE SET
+             bucket_hour = excluded.bucket_hour,
+             report_date = excluded.report_date,
+             calls = excluded.calls,
+             sessions = excluded.sessions,
+             input_tokens = excluded.input_tokens,
+             cache_read_tokens = excluded.cache_read_tokens,
+             output_tokens = excluded.output_tokens,
+             thinking_tokens = excluded.thinking_tokens,
+             total_tokens = excluded.total_tokens,
+             cost_usd = excluded.cost_usd,
+             saved_cost_usd = excluded.saved_cost_usd,
+             unpriced_calls = excluded.unpriced_calls,
+             updated_at = excluded.updated_at`;
+
+      hourStmts.push(
+        env.DB.prepare(usageSql).bind(
+          h.bucket_hour,
+          h.bucket_start_ms,
+          h.report_date,
+          memberId,
+          deviceId,
+          h.totals.calls,
+          h.totals.sessions,
+          h.totals.input_tokens,
+          h.totals.cache_read_tokens,
+          h.totals.output_tokens,
+          h.totals.thinking_tokens,
+          h.totals.total_tokens,
+          h.totals.cost_usd,
+          h.totals.saved_cost_usd,
+          h.totals.unpriced_calls,
+          nowMs,
+        ),
+      );
+    }
+
+    // Surgical diff for device_hourly_models: delete only removed model_ids,
+    // and upsert only new/changed model rows (skipping unchanged rows completely).
+    if (existingModelsMap && existingModelsMap.size > 0) {
+      const incomingModelIds = new Set(h.models.map((m) => m.model_id));
+      for (const existingModelId of existingModelsMap.keys()) {
+        if (!incomingModelIds.has(existingModelId)) {
+          hourMutated = true;
+          hourStmts.push(
+            env.DB.prepare(
+              `DELETE FROM device_hourly_models
+               WHERE bucket_start_ms = ? AND member_id = ? AND device_id = ? AND model_id = ?`,
+            ).bind(h.bucket_start_ms, memberId, deviceId, existingModelId),
+          );
+        }
+      }
+    }
 
     for (const m of h.models) {
+      const existingModel = existingModelsMap ? existingModelsMap.get(m.model_id) || null : null;
+      if (hourlyModelUnchanged(existingModel, h.bucket_hour, h.report_date, m)) {
+        continue;
+      }
+
       modelsUpserted += 1;
-      hourStmts.push(
-        env.DB.prepare(
-          `INSERT INTO device_hourly_models (
+      hourMutated = true;
+
+      const modelIndexColsUnchanged =
+        existingModel &&
+        existingModel.bucket_hour === h.bucket_hour &&
+        existingModel.report_date === h.report_date &&
+        existingModel.pool_key === m.pool_key;
+
+      // Omitting indexed columns (report_date, pool_key) from DO UPDATE avoids
+      // rewriting secondary indexes on in-place counter updates (1 row_written vs 5).
+      const modelSql = modelIndexColsUnchanged
+        ? `INSERT INTO device_hourly_models (
              bucket_hour, bucket_start_ms, report_date, member_id, device_id,
              model_id, model_short, pool_key, calls, input_tokens,
              cache_read_tokens, output_tokens, thinking_tokens, total_tokens,
              cost_usd, saved_cost_usd, unpriced_calls, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).bind(
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(bucket_start_ms, member_id, device_id, model_id) DO UPDATE SET
+             model_short = excluded.model_short,
+             calls = excluded.calls,
+             input_tokens = excluded.input_tokens,
+             cache_read_tokens = excluded.cache_read_tokens,
+             output_tokens = excluded.output_tokens,
+             thinking_tokens = excluded.thinking_tokens,
+             total_tokens = excluded.total_tokens,
+             cost_usd = excluded.cost_usd,
+             saved_cost_usd = excluded.saved_cost_usd,
+             unpriced_calls = excluded.unpriced_calls,
+             updated_at = excluded.updated_at`
+        : `INSERT INTO device_hourly_models (
+             bucket_hour, bucket_start_ms, report_date, member_id, device_id,
+             model_id, model_short, pool_key, calls, input_tokens,
+             cache_read_tokens, output_tokens, thinking_tokens, total_tokens,
+             cost_usd, saved_cost_usd, unpriced_calls, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(bucket_start_ms, member_id, device_id, model_id) DO UPDATE SET
+             bucket_hour = excluded.bucket_hour,
+             report_date = excluded.report_date,
+             model_short = excluded.model_short,
+             pool_key = excluded.pool_key,
+             calls = excluded.calls,
+             input_tokens = excluded.input_tokens,
+             cache_read_tokens = excluded.cache_read_tokens,
+             output_tokens = excluded.output_tokens,
+             thinking_tokens = excluded.thinking_tokens,
+             total_tokens = excluded.total_tokens,
+             cost_usd = excluded.cost_usd,
+             saved_cost_usd = excluded.saved_cost_usd,
+             unpriced_calls = excluded.unpriced_calls,
+             updated_at = excluded.updated_at`;
+
+      hourStmts.push(
+        env.DB.prepare(modelSql).bind(
           h.bucket_hour,
           h.bucket_start_ms,
           h.report_date,
@@ -796,6 +1100,12 @@ export async function handleIngest(request, env, ctx = null, nowMs = Date.now())
         ),
       );
     }
+
+    if (hourMutated) {
+      hoursUpserted += 1;
+    }
+
+    if (hourStmts.length === 0) continue;
 
     if (currentBatch.length > 0 && currentBatch.length + hourStmts.length > BATCH_STMT_CHUNK_LIMIT) {
       await env.DB.batch(currentBatch);
@@ -856,7 +1166,28 @@ export async function handleIngest(request, env, ctx = null, nowMs = Date.now())
           quotaSnapshot.observed_at_ms >= Number(existingShared.observed_at_ms));
 
       const quotaStmts = [];
-      if (shouldUpdateMember) {
+      const incomingMemberQuota = {
+        pool_family: pool.pool_family,
+        remaining_5h_pct: pool.remaining_5h_pct,
+        reset_5h_ms: pool.reset_5h_ms,
+        remaining_weekly_pct: pool.remaining_weekly_pct,
+        reset_weekly_ms: pool.reset_weekly_ms,
+        tier_id: quotaSnapshot.tier.tier_id,
+        tier_name: quotaSnapshot.tier.tier_name,
+        tier_multiplier: quotaSnapshot.tier.tier_multiplier,
+        plan_name: quotaSnapshot.tier.plan_name,
+        is_stale: incomingStaleInt,
+        observed_at_ms: quotaSnapshot.observed_at_ms,
+        reported_by_device: deviceId,
+        reported_by_member: memberId,
+      };
+      const memberQuotaChanged =
+        shouldUpdateMember && !quotaSnapshotRowUnchanged(existingMember, incomingMemberQuota);
+      const sharedQuotaChanged =
+        shouldUpdateShared &&
+        !quotaSnapshotRowUnchanged(existingShared, incomingMemberQuota, { includeMember: true });
+
+      if (memberQuotaChanged) {
         quotaStmts.push(
           env.DB.prepare(
             `INSERT INTO member_quota_snapshots (
@@ -899,7 +1230,7 @@ export async function handleIngest(request, env, ctx = null, nowMs = Date.now())
         );
       }
 
-      if (shouldUpdateShared) {
+      if (sharedQuotaChanged) {
         quotaStmts.push(
           env.DB.prepare(
             `INSERT INTO shared_quota_state (
@@ -988,49 +1319,62 @@ export async function handleIngest(request, env, ctx = null, nowMs = Date.now())
               ? re.samples_weekly
               : Number(baseCap?.auto_samples_weekly || 0);
 
-            quotaStmts.push(
-              env.DB.prepare(
-                `INSERT INTO pool_capacity_state (
-                   pool_key, default_eq_full_5h_usd, default_eq_full_weekly_usd,
-                   auto_eq_full_5h_usd, auto_eq_full_weekly_usd,
-                   auto_source_5h, auto_source_weekly,
-                   auto_samples_5h, auto_samples_weekly,
-                   auto_observed_at_ms, auto_reported_by, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(pool_key) DO UPDATE SET
-                   auto_eq_full_5h_usd = excluded.auto_eq_full_5h_usd,
-                   auto_eq_full_weekly_usd = excluded.auto_eq_full_weekly_usd,
-                   auto_source_5h = excluded.auto_source_5h,
-                   auto_source_weekly = excluded.auto_source_weekly,
-                   auto_samples_5h = excluded.auto_samples_5h,
-                   auto_samples_weekly = excluded.auto_samples_weekly,
-                   auto_observed_at_ms = excluded.auto_observed_at_ms,
-                   auto_reported_by = excluded.auto_reported_by,
-                   updated_at = excluded.updated_at`,
-              ).bind(
-                pool.pool_key,
-                defaults.eq_full_5h_usd,
-                defaults.eq_full_weekly_usd,
-                nextAuto5h,
-                nextAutoWeekly,
-                nextSource5h,
-                nextSourceWeekly,
-                nextSamples5h,
-                nextSamplesWeekly,
-                quotaSnapshot.observed_at_ms,
-                memberId,
-                nowMs,
-              ),
-            );
+            const capUnchanged =
+              baseCap &&
+              numbersEqual(baseCap.auto_eq_full_5h_usd, nextAuto5h) &&
+              numbersEqual(baseCap.auto_eq_full_weekly_usd, nextAutoWeekly) &&
+              nullableValuesEqual(baseCap.auto_source_5h, nextSource5h) &&
+              nullableValuesEqual(baseCap.auto_source_weekly, nextSourceWeekly) &&
+              Number(baseCap.auto_samples_5h || 0) === nextSamples5h &&
+              Number(baseCap.auto_samples_weekly || 0) === nextSamplesWeekly &&
+              Number(baseCap.auto_observed_at_ms || 0) === quotaSnapshot.observed_at_ms &&
+              nullableValuesEqual(baseCap.auto_reported_by, memberId);
+
+            if (!capUnchanged) {
+              quotaStmts.push(
+                env.DB.prepare(
+                  `INSERT INTO pool_capacity_state (
+                     pool_key, default_eq_full_5h_usd, default_eq_full_weekly_usd,
+                     auto_eq_full_5h_usd, auto_eq_full_weekly_usd,
+                     auto_source_5h, auto_source_weekly,
+                     auto_samples_5h, auto_samples_weekly,
+                     auto_observed_at_ms, auto_reported_by, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(pool_key) DO UPDATE SET
+                     auto_eq_full_5h_usd = excluded.auto_eq_full_5h_usd,
+                     auto_eq_full_weekly_usd = excluded.auto_eq_full_weekly_usd,
+                     auto_source_5h = excluded.auto_source_5h,
+                     auto_source_weekly = excluded.auto_source_weekly,
+                     auto_samples_5h = excluded.auto_samples_5h,
+                     auto_samples_weekly = excluded.auto_samples_weekly,
+                     auto_observed_at_ms = excluded.auto_observed_at_ms,
+                     auto_reported_by = excluded.auto_reported_by,
+                     updated_at = excluded.updated_at`,
+                ).bind(
+                  pool.pool_key,
+                  defaults.eq_full_5h_usd,
+                  defaults.eq_full_weekly_usd,
+                  nextAuto5h,
+                  nextAutoWeekly,
+                  nextSource5h,
+                  nextSourceWeekly,
+                  nextSamples5h,
+                  nextSamplesWeekly,
+                  quotaSnapshot.observed_at_ms,
+                  memberId,
+                  nowMs,
+                ),
+              );
+            }
           }
         }
       }
 
       if (quotaStmts.length > 0) {
         await env.DB.batch(quotaStmts);
-        if (shouldUpdateMember || shouldUpdateShared) {
-          poolsUpdated.push(pool.pool_key);
-        }
+      }
+      if (memberQuotaChanged || sharedQuotaChanged) {
+        poolsUpdated.push(pool.pool_key);
       }
 
       // Persist per-device model multipliers and recompute cross-device median weights
@@ -1107,7 +1451,7 @@ export async function handleIngest(request, env, ctx = null, nowMs = Date.now())
   await afterIngestHook(env, ctx, {
     memberId,
     deviceId,
-    hoursUpserted: hourly.length,
+    hoursUpserted,
     modelsUpserted,
     quotaSnapshot,
     cyclesOpened,
@@ -1118,7 +1462,7 @@ export async function handleIngest(request, env, ctx = null, nowMs = Date.now())
     ok: true,
     member_id: memberId,
     device_id: deviceId,
-    hours_upserted: hourly.length,
+    hours_upserted: hoursUpserted,
     models_upserted: modelsUpserted,
     pools_updated: poolsUpdated,
     cycles_opened: cyclesOpened,
